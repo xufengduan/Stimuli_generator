@@ -491,6 +491,24 @@ Then run the same `python -m pip install -e .` and `stimulus-generator webui --h
 
 The command name remains `stimulus-generator` although the interface is called **StimMAS**. You can also launch it with `python run.py webui --host 127.0.0.1`. To use another port, append `--port 5002` and open `http://127.0.0.1:5002`.
 
+### Local batches using Codex or CodeBuddy
+
+Sign in to your installed `codex` or `codebuddy` CLI. StimMAS uses the CLI's existing model access and sends every generation, validation, or scoring request in a fresh session.
+
+Run `stimulus-generator web` to open the original research form with local assistant support. The [active/passive example](http://127.0.0.1:5051/?study=active-passive) fills the editable design, example items, criteria, and ratings before you select **Generate stimulus**.
+
+```bash
+stimulus-generator preview --config examples/active-passive.json
+stimulus-generator generate --config examples/active-passive.json \
+  --assistant codex --limit 2 --review --output-dir outputs/active-passive-pilot
+```
+
+`preview` makes zero model calls. `--review` pauses before generation and after each scored item. Stop at a review prompt or press Ctrl+C to save completed items. Edit a copy of the study JSON to change the design, criteria, or scoring scales. Each run writes `study.json`, `run.json` and, when it has completed items, both CSV variants. Select `--assistant codebuddy` to use CodeBuddy's own login.
+
+For local desktop integration, install `python -m pip install -e '.[mcp]'`. Register `python -m stimulus_generator.stimmas_mcp --output-root /absolute/path/to/stimmas-results` as a stdio MCP server in [Codex](https://learn.chatgpt.com/guides/best-practices#use-mcps-for-external-context) or [WorkBuddy](https://open.workbuddy.cn/docs/connector). Use the absolute path to the Python executable with StimMAS installed. The [StimMAS Skill](plugins/stimmas/skills/stimmas/SKILL.md) supports both reviewing a proposed study before generation and running explicitly delegated auto research.
+
+The repo-local Codex marketplace uses `~/.local/share/stimmas/venv/bin/python` on macOS and Linux. Install this checkout with the `mcp` extra into that environment, then run `codex plugin marketplace add /absolute/path/to/this/checkout` and `codex plugin add stimmas@stimmas-local`.
+
 ### Frontend development and checks
 
 Flask serves the committed `static/ui-react.js` bundle. Node.js is needed only when developing the frontend. After editing React sources, rebuild and commit the bundle:

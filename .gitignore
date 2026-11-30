@@ -31,3 +31,7 @@ sessions/
 *.pyc
 outputs/
 node_modules/
+
+.DS_Store
+.env.*
+*.egg-info/

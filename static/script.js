@@ -56,6 +56,7 @@ const addAgent2Button = document.getElementById("add_agent_2_property_button");
 const agent3PropertiesTable = document.getElementById('agent3PropertiesTable');
 const addAgent3Button = document.getElementById('add_agent_3_property_button');
 const modelChoice = document.getElementById('model_choice');
+const localAssistant = document.getElementById('local-assistant');
 const apiKeyInput = document.getElementById('api_key');
 const generationStatus = document.getElementById('generation_status'); // Get generation status element
 const autoGenerateButton = document.getElementById('auto_generate_button'); // Get AutoGenerate button element
@@ -440,81 +441,6 @@ function checkSocketConnection() {
         return false;
     }
     return true;
-}
-
-// Ensure WebSocket connection and wait for connection establishment before executing callback
-function ensureSocketConnection(callback, maxWaitTime = 5000) {
-    // If WebSocket is already connected, execute callback directly
-    if (socket && socket.connected) {
-        console.log("WebSocket already connected, executing operation");
-        callback();
-        return;
-    }
-
-    console.log("WebSocket not connected, attempting reconnection...");
-
-    // Reset retry counters
-    socketReconnectAttempts = 0;
-    socketBackoffDelay = 1000;
-
-    // Set retry counter
-    let retryCount = 0;
-    const maxRetries = 3;
-
-    // Create retry function
-    function attemptConnection() {
-        retryCount++;
-        console.log(`Connection attempt ${retryCount}/${maxRetries}...`);
-
-        // Reinitialize WebSocket connection
-        socketConnectionInProgress = false; // Ensure new connection can be made
-        initializeSocket();
-
-        // Wait for connection establishment timeout
-        const timeoutId = setTimeout(() => {
-            console.warn(`WebSocket connection timeout (attempt ${retryCount}/${maxRetries})`);
-
-            // If there are remaining retries, continue attempting
-            if (retryCount < maxRetries) {
-                attemptConnection();
-            } else {
-                console.error("WebSocket connection failed, attempting to continue operation");
-                // Try to continue execution to maintain user experience
-                callback();
-            }
-        }, maxWaitTime);
-
-        // Listen for successful connection event
-        socket.once('connect', () => {
-            clearTimeout(timeoutId); // Clear timeout timer
-            console.log("WebSocket connection successful");
-
-            // Wait for server_status confirmation to ensure room join success
-            const roomConfirmTimeoutId = setTimeout(() => {
-                console.warn("No room confirmation received, continuing operation");
-                // Brief delay to ensure event listeners are registered
-                setTimeout(callback, 200);
-            }, 1000);
-
-            // Add one-time listener for server_status message
-            socket.once('server_status', (data) => {
-                clearTimeout(roomConfirmTimeoutId);
-                console.log("Received server status confirmation:", data);
-
-                if (data.room_joined) {
-                    console.log("Successfully joined room:", data.session_id);
-                } else {
-                    console.warn("Failed to join room or no room information provided");
-                }
-
-                // Brief delay to ensure event listeners are registered
-                setTimeout(callback, 200);
-            });
-        });
-    }
-
-    // Start first connection attempt
-    attemptConnection();
 }
 
 // Handle log messages
@@ -920,7 +846,10 @@ function handleModelChange() {
     const customModelConfig = document.getElementById('custom_model_config');
     const apiKeyInput = document.getElementById('api_key');
 
-    if (modelSelect.value === 'custom') {
+    if (modelSelect.value === 'assistant_cli') {
+        apiKeyInput.disabled = true;
+        apiKeyInput.required = false;
+    } else if (modelSelect.value === 'custom') {
         customModelConfig.style.display = 'block';
         apiKeyInput.disabled = false;
         apiKeyInput.required = true;
@@ -969,9 +898,61 @@ function setModelConfigurationMode(mode) {
         applyModelPreset();
     }
     // Both modes use the existing OpenAI-compatible API configuration.
-    modelChoice.value = 'custom';
+    modelChoice.value = localAssistant.value ? 'assistant_cli' : 'custom';
     handleModelChange();
     window.dispatchEvent(new CustomEvent('stimmas:model-mode', { detail: { mode } }));
+}
+
+function selectInferenceBackend() {
+    const useAssistant = Boolean(localAssistant.value);
+    modelChoice.value = useAssistant ? 'assistant_cli' : 'custom';
+    document.querySelectorAll('[data-api-model-setting]').forEach(section => { section.hidden = useAssistant; });
+    document.getElementById('local-assistant-help').hidden = !useAssistant;
+    autoGenerateButton.hidden = useAssistant;
+    handleModelChange();
+}
+
+function loadStudyExample(study) {
+    const design = document.getElementById('experiment_design');
+    const elements = new Set(study.unique_elements);
+    itemsContainer.replaceChildren(...study.examples.map(example => {
+        const item = createExampleItem();
+        for (const kind of ['condition', 'element']) {
+            const fields = study.fields.filter(field => elements.has(field) === (kind === 'element'));
+            item.querySelector(`[data-example-kind="${kind}"] tbody`).replaceChildren(
+                ...fields.map(field => createExampleRow(field, example[field])));
+        }
+        return item;
+    }));
+    renumberExampleItems();
+    design.value = study.design;
+    fillValidatorTable(study.validator);
+    fillScorerTable(study.scorer);
+    document.getElementById('iteration').value = study.items;
+    document.getElementById('agent2_individual_validation').checked = Boolean(study.individual_validation);
+    document.getElementById('agent3_individual_scoring').checked = Boolean(study.individual_scoring);
+}
+
+async function initializeLocalAssistants() {
+    try {
+        const response = await fetch('/local_assistant_options');
+        if (!response.ok) return;
+        const {assistants, example} = await response.json();
+        if (!assistants.length) return;
+        const labels = {codex: 'Codex (local sign-in)', codebuddy: 'CodeBuddy (local sign-in)'};
+        for (const name of assistants) localAssistant.add(new Option(labels[name] || name, name));
+        document.getElementById('local-assistant-step').hidden = false;
+        localAssistant.addEventListener('change', selectInferenceBackend);
+
+        if (!example) return;
+        if (new URLSearchParams(window.location.search).get('study') === 'active-passive') {
+            localAssistant.value = assistants[0];
+            selectInferenceBackend();
+            loadStudyExample({...example, items: 2});
+        }
+    } catch (error) {
+        console.debug('Local assistant options unavailable', error);
+    }
 }
 
 function setApiKeyVisibility(visible) {
@@ -983,7 +964,7 @@ function setApiKeyVisibility(visible) {
 }
 
 function setModelControlsDisabled(disabled) {
-    document.querySelectorAll('[data-model-mode], #predefined_model, #toggle_api_key, [data-parameter-control]').forEach(control => {
+    document.querySelectorAll('[data-model-mode], #predefined_model, #toggle_api_key, #local-assistant, [data-parameter-control]').forEach(control => {
         control.disabled = disabled;
     });
     window.dispatchEvent(new CustomEvent('stimmas:controls-disabled', { detail: { disabled } }));
@@ -1060,6 +1041,7 @@ modelChoice.addEventListener('change', handleModelChange);
 
 // Initialize on page load
 document.addEventListener('DOMContentLoaded', initializePage);
+document.addEventListener('DOMContentLoaded', initializeLocalAssistants);
 
 // Initialize model selection state
 handleModelChange();
@@ -1384,15 +1366,15 @@ async function refreshGenerationHistory() {
 }
 
 // Show generating status text
-function showGeneratingStatus() {
-    generationStatus.textContent = "Generating...";
+function showGeneratingStatus(message = 'Starting generation…') {
+    generationStatus.textContent = message;
     generationStatus.className = "generation-status generating";
     generationStatus.style.display = "inline-block";
 }
 
 // Show checking status text
 function showCheckingStatus() {
-    generationStatus.textContent = "Scoring & Checking status & Creating file...";
+    generationStatus.textContent = 'Preparing CSV…';
     generationStatus.className = "generation-status checking";
     generationStatus.style.display = "inline-block";
 }
@@ -1513,8 +1495,8 @@ function resetUI() {
 }
 
 function validateInputs() {
-    if (!validateAdvancedParameters()) return false;
     const selectedModel = modelChoice.value;
+    if (selectedModel !== 'assistant_cli' && !validateAdvancedParameters()) return false;
     const apiKey = document.getElementById('api_key').value.trim();
     const iteration = document.getElementById('iteration').value.trim();
     const experimentDesign = document.getElementById('experiment_design').value.trim();
@@ -1626,8 +1608,7 @@ generateButton.addEventListener('click', () => {
         return; // If frontend input checks fail, terminate "Generate Stimulus" related operations
     }
 
-    // Ensure WebSocket connection
-    ensureSocketConnection(startGeneration);
+    startGeneration();
 });
 
 // Extract generation process as a standalone function
@@ -1720,7 +1701,6 @@ function startGeneration() {
         avoidDuplicationFields: generatorConfiguration.avoidDuplicationFields,
         agent2Properties: JSON.stringify(agent2Properties),
         agent3Properties: JSON.stringify(agent3Properties),
-        apiKey: document.getElementById('api_key').value,
         modelChoice: document.getElementById('model_choice').value,
         experimentDesign: document.getElementById('experiment_design').value,
         previousStimuli: previousStimuli,
@@ -1728,6 +1708,8 @@ function startGeneration() {
         agent2IndividualValidation: document.getElementById('agent2_individual_validation').checked,
         agent3IndividualScoring: document.getElementById('agent3_individual_scoring').checked
     };
+    if (settings.modelChoice === 'assistant_cli') settings.assistant = localAssistant.value;
+    else settings.apiKey = apiKeyInput.value;
 
     // Add custom model parameters if custom model is selected
     if (settings.modelChoice === 'custom') {
@@ -1769,24 +1751,24 @@ function startGeneration() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(settings)
         }, 15000)
-            .then(response => {
+            .then(async response => {
                 if (!response.ok) {
-                    throw new Error(`Failed to start stimulus generation: ${response.status} ${response.statusText.trim()}.`);
+                    const payload = await response.json().catch(() => ({}));
+                    const error = new Error(payload.message || `Failed to start stimulus generation (${response.status}).`);
+                    error.retryable = response.status >= 500;
+                    throw error;
                 }
                 return response.json();
             })
             .then(data => {
                 console.log('Stimulus generation started, server response:', data);
-                alert('Stimulus generation started!');
-
-                // Start checking generation status
                 checkGenerationStatus();
             })
             .catch(error => {
                 console.error('Error starting stimulus generation:', error);
 
                 // If there are retries left, continue trying
-                if (fetchRetryCount <= maxFetchRetries) {
+                if (error.retryable !== false && fetchRetryCount <= maxFetchRetries) {
                     console.log(`Request failed, trying again...`);
                     setTimeout(attemptFetch, 2000);  // Wait 2 seconds before retrying
                 } else {
@@ -1869,34 +1851,22 @@ function checkGenerationStatus() {
 
                     // Create download link element
                     const link = document.createElement('a');
-                    hideGenerationStatus(); // Hide status text
 
                     // Use timestamp URL to avoid browser cache
                     link.href = downloadUrl;
                     link.download = currentFile;
                     document.body.appendChild(link); // Add to DOM
 
-                    // Show success message based on whether it's partial or complete
-                    if (data.partial) {
-                        alert('Generation stopped. Partial data saved and will be downloaded.');
-                    } else {
-                        alert('Stimulus generation complete!');
-                    }
-
                     // Clear waiting flag
                     window.waitingForStopData = false;
 
-                    // Download file
-                    setTimeout(() => {
-                        link.click();
-                        // Remove link from DOM after completion
-                        setTimeout(() => {
-                            document.body.removeChild(link);
-                        }, 100);
-                    }, 500);
-
-                    // Reset UI state
+                    link.click();
+                    link.remove();
                     resetUI();
+                    updateProgress(data.partial ? (data.progress ?? 0) : 100);
+                    generationStatus.textContent = data.partial ? 'Partial results saved.' : 'Complete. CSV ready.';
+                    generationStatus.className = 'generation-status';
+                    generationStatus.style.display = 'inline-block';
 
                     // Reset polling counter
                     window.retryCount = 0;
@@ -1919,11 +1889,7 @@ function checkGenerationStatus() {
                 if (data.stopping) {
                     console.log("Stopping... waiting for partial data to be saved");
                     // Show stopping status
-                    const statusTextElement = document.getElementById('generation-status-text');
-                    if (statusTextElement) {
-                        statusTextElement.textContent = 'Stopping... Saving partial data...';
-                        statusTextElement.style.display = 'block';
-                    }
+                    showGeneratingStatus('Stopping and saving partial results…');
                     // Poll more frequently while stopping
                     window.statusCheckTimer = setTimeout(function () {
                         checkGenerationStatus();
@@ -1941,10 +1907,12 @@ function checkGenerationStatus() {
                         checkGenerationStatus();
                     }, 2000); // Extend to 2 seconds to wait for file generation
                 } else {
-                    // Ensure "Generating..." text is displayed
-                    if (data.progress > 0 && data.progress < 100) {
-                        showGeneratingStatus();
-                    }
+                    const labels = {generating: 'Generating candidate', validating: 'Checking criteria', scoring: 'Scoring accepted item'};
+                    const stage = data.stage;
+                    const detail = stage && labels[stage.name]
+                        ? `Item ${stage.item}/${stage.total} · ${labels[stage.name]} · ${stage.seconds}s`
+                        : 'Starting generation…';
+                    showGeneratingStatus(detail);
 
                     // Adjust polling frequency based on progress, the higher the progress, the more frequent the check
                     let pollInterval = 1000; // Default 1 second
@@ -2625,9 +2593,9 @@ function fillScorerTable(scoringDimensions) {
             const cells = updatedRows[index].querySelectorAll('input');
             if (cells.length >= 4) {
                 cells[0].value = key;
-                cells[1].value = value;
-                cells[2].value = '0';  // Default minimum value
-                cells[3].value = '10'; // Default maximum value
+                cells[1].value = value?.description ?? value;
+                cells[2].value = value?.minimum ?? 0;
+                cells[3].value = value?.maximum ?? 10;
             }
             index++;
         }

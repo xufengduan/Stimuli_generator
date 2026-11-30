@@ -289,7 +289,17 @@ def test_http_generate_status_download_and_websocket(client, monkeypatch, tmp_pa
     monkeypatch.chdir(tmp_path)
     model = Mock()
     model.get_default_params.return_value = {'model': 'gpt-4o'}
-    model.generate_completion.side_effect = [{'text': 'hello'}, {'ok': True}, {'quality': 6}]
+    scoring_started, finish_scoring = Event(), Event()
+    responses = iter([{'text': 'hello'}, {'ok': True}, {'quality': 6}])
+
+    def complete(*_):
+        result = next(responses)
+        if 'quality' in result:
+            scoring_started.set()
+            assert finish_scoring.wait(5)
+        return result
+
+    model.generate_completion.side_effect = complete
     monkeypatch.setattr(backend, 'create_model_client', lambda *a: model)
     ws = web.socketio.test_client(web.app)
     ws.emit('join_session', {'session_id': 'integration'})
@@ -299,6 +309,13 @@ def test_http_generate_status_download_and_websocket(client, monkeypatch, tmp_pa
         'agent2Properties': json.dumps({'ok': {'type': 'boolean'}}),
         'agent3Properties': json.dumps({'quality': {'type': 'integer', 'minimum': 1, 'maximum': 7}})})
     assert response.status_code == 200
+    try:
+        assert scoring_started.wait(5)
+        running = client.get('/integration/generation_status').get_json()
+        assert running['status'] == 'running' and running['progress'] == 0
+        assert (running['stage']['name'], running['stage']['item'], running['stage']['total']) == ('scoring', 1, 1)
+    finally:
+        finish_scoring.set()
     web.active_sessions['integration']['generation_thread'].join(5)
     assert not web.active_sessions['integration']['generation_thread'].is_alive()
     status = client.get('/integration/generation_status').get_json()

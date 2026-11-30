@@ -8,6 +8,9 @@ import re
 from threading import Event, Thread, Lock
 from functools import wraps
 from multiprocessing import Value
+from pathlib import Path
+from urllib.parse import urlsplit
+from .assistant_cli import ADAPTERS
 from .backend import generate_stimuli, custom_model_inference_handler
 from .csv_export import EXPORT_VERSION, export_csv_bytes, raw_csv_bytes, read_archived_csv, download_names
 from collections import defaultdict
@@ -272,7 +275,7 @@ def health_check():
     return jsonify({
         "status": "ok",
         "timestamp": time.time(),
-        "version": "1.0.0",
+        "version": "1.1.0",
         "service": "stimulus-generator"
     })
 
@@ -282,7 +285,9 @@ def homepage():
     # Create a new session ID
     session_id = str(uuid.uuid4())
     # Redirect to the URL with the session ID
-    return redirect(f"/{session_id}")
+    study = request.args.get('study')
+    return redirect(url_for('session_homepage', session_id=session_id,
+                            study=study if study == 'active-passive' else None))
 
 
 @app.route("/<session_id>")
@@ -290,6 +295,23 @@ def session_homepage(session_id):
     # Return the homepage HTML
     root_dir = WEB_ROOT
     return send_from_directory(root_dir, 'webpage.html')
+
+
+def local_assistant_request():
+    origin = request.headers.get('Origin')
+    return (app.config.get('LOCAL_ASSISTANTS', False) and request.remote_addr in {'127.0.0.1', '::1'}
+            and urlsplit(request.host_url).hostname in {'127.0.0.1', 'localhost', '::1'}
+            and (origin is None or origin == request.host_url.rstrip('/')))
+
+
+@app.route('/local_assistant_options')
+def local_assistant_options():
+    if not local_assistant_request():
+        return jsonify({'assistants': []})
+    assistants = [name for name, adapter in ADAPTERS.items() if shutil.which(adapter.executable)]
+    example = Path(WEB_ROOT) / 'examples' / 'active-passive.json'
+    return jsonify({'assistants': assistants,
+                    'example': json.loads(example.read_text(encoding='utf-8')) if example.is_file() else None})
 
 
 @app.route('/static/<path:filename>')
@@ -366,6 +388,14 @@ def generate_stimulus(session_id):
         model_choice = data.get('modelChoice', '')
         if not model_choice:
             return jsonify({'status': 'error', 'message': 'Please select a model'}), 400
+        if model_choice == 'assistant_cli':
+            if not local_assistant_request():
+                return jsonify({'status': 'error', 'message': 'Start the local assistant web server to use this option.'}), 403
+            assistant = data.get('assistant')
+            if not isinstance(assistant, str) or assistant not in ADAPTERS:
+                return jsonify({'status': 'error', 'message': 'Select a supported local assistant.'}), 400
+            if not shutil.which(ADAPTERS[assistant].executable):
+                return jsonify({'status': 'error', 'message': f'Install {assistant} and add it to PATH.'}), 400
 
         try:
             parsed_properties = {key: json.loads(data.get(key, default)) for key, default in (('agent1Properties', '{}'), ('agent2Properties', '{}'), ('agent3Properties', '{}'), ('previousStimuli', '[]'))}
@@ -390,6 +420,9 @@ def generate_stimulus(session_id):
             'agent_3_individual_scoring': data.get('agent3IndividualScoring', False),
             'avoid_duplication_fields': data.get('avoidDuplicationFields', []),
         }
+
+        if model_choice == 'assistant_cli':
+            settings['assistant'] = assistant
 
         # Add custom model parameters if custom model is selected
         if model_choice == 'custom':
@@ -433,6 +466,7 @@ def generate_stimulus(session_id):
             session_state['generation_file'] = None
             # Clear the error message before each generation
             session_state['error_message'] = None
+            session_state['stage'] = None
             session_state['dataframe'] = None  # Reset the dataframe
             # Clear the old thread reference
             session_state['generation_thread'] = None
@@ -479,6 +513,12 @@ def generate_stimulus(session_id):
 
         # Add the callback function to settings
         settings['session_update_callback'] = update_session_callback
+
+        def set_stage(name, item):
+            session_state['stage'] = {'name': name, 'item': item, 'total': iteration,
+                                      'started': time.monotonic()}
+
+        settings['stage_callback'] = set_stage
 
         def run_generation():
             try:
@@ -690,17 +730,15 @@ def generation_status(session_id):
                 print(
                     f"Session {session_id} - Progress: {progress:.2f}%, Current: {session_state['current_iteration'].value}, Total: {session_state['total_iterations'].value}, Thread running: {thread_running}")
 
-                # Only when the iteration is complete, the file is generated, and the generation thread is completed, it is truly completed
-                if (session_state['current_iteration'].value == session_state['total_iterations'].value
-                        and session_state['generation_file']
-                        and not thread_running):
+                if session_state['generation_file'] and not thread_running:
 
                     # Check if the file name contains the current session ID, avoiding returning files from other sessions
                     filename = session_state['generation_file']
                     if session_id in filename:
                         # Output file information for debugging
                         print(f"Returning completed file: {filename}")
-                        return jsonify({'status': 'completed', 'file': filename})
+                        return jsonify({'status': 'completed', 'file': filename, 'partial': progress < 100,
+                                        'progress': progress})
                     else:
                         # The file name does not match the current session, possibly an incorrect file
                         print(
@@ -713,7 +751,11 @@ def generation_status(session_id):
                         session_state['error_message'] = "Generation completed but no file was produced"
                         return jsonify({'status': 'error', 'error_message': 'Generation completed but no file was produced. Please refresh the page and try again.'})
 
-                    return jsonify({'status': 'running', 'progress': progress})
+                    stage = session_state.get('stage')
+                    if stage:
+                        stage = {**stage, 'seconds': int(time.monotonic() - stage['started'])}
+                        del stage['started']
+                    return jsonify({'status': 'running', 'progress': progress, 'stage': stage})
 
     # If there is no active session in the global dictionary, fall back to loading from the file
     session_state = load_session(session_id)
@@ -749,13 +791,13 @@ def generation_status(session_id):
         print(
             f"Session {session_id} - Progress: {progress:.2f}%, Current: {session_state['current_iteration'].value}, Total: {session_state['total_iterations'].value}")
 
-        # When loading from a file, there is no thread information, so only based on progress and file situation to judge
-        if session_state['current_iteration'].value == session_state['total_iterations'].value and session_state['generation_file']:
+        if session_state['generation_file']:
             # Check if the file name contains the current session ID
             filename = session_state['generation_file']
             if session_id in filename:
                 print(f"Returning completed file (from disk): {filename}")
-                return jsonify({'status': 'completed', 'file': filename})
+                return jsonify({'status': 'completed', 'file': filename, 'partial': progress < 100,
+                                'progress': progress})
             else:
                 print(
                     f"Warning: File {filename} does not match session {session_id}")

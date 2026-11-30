@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "source": "https://github.com/xufengduan/Stimuli_generator#step-2-examples",
+  "design": "We are designing stimuli for an experiment investigating how active and passive voice affect sentence comprehension in adult English speakers.\n\nEach stimulus item should contain four components in this order: Verb, Name, Active Condition, and Passive Condition.\n\nThe experiment includes two conditions:\n\n- Active Condition: A simple English sentence in the present tense, with the named person as the agent.\n- Passive Condition: A passive-voice version of the same sentence, using a by-phrase that names the same agent.\n\nAll stimuli should meet the following requirements:\n\n- Use the same verb, name, and object in both sentences within an item.\n- Give every new item a verb and a name that have not appeared in the examples or earlier generated items.\n- Use common transitive verbs, familiar objects, and plausible everyday events.\n- Use a singular subject and grammatically correct present-tense verb forms.\n- Avoid idioms, ambiguous pronouns, and emotionally disturbing content.\n- Keep the component labels exactly as Verb, Name, Active Condition, and Passive Condition.\n\nStimuli across conditions should be matched for meaning, vocabulary, and event plausibility. Allow the grammatical changes required to form the passive voice; the passive sentence need not have the same word count as the active sentence.",
+  "items": 5,
+  "fields": [
+    "Verb",
+    "Name",
+    "Active Condition",
+    "Passive Condition"
+  ],
+  "unique_elements": [
+    "Verb",
+    "Name"
+  ],
+  "examples": [
+    {
+      "Verb": "eat",
+      "Name": "Alice",
+      "Active Condition": "Alice eats an apple.",
+      "Passive Condition": "An apple is eaten by Alice."
+    },
+    {
+      "Verb": "read",
+      "Name": "Ben",
+      "Active Condition": "Ben reads the letter.",
+      "Passive Condition": "The letter is read by Ben."
+    },
+    {
+      "Verb": "paint",
+      "Name": "Clara",
+      "Active Condition": "Clara paints a wall.",
+      "Passive Condition": "A wall is painted by Clara."
+    }
+  ],
+  "validator": {
+    "SameMeaning": "The active and passive sentences describe the same event with the same agent and object.",
+    "CorrectVoice": "Active Condition is in active voice. Passive Condition is in passive voice and contains a by-phrase naming the agent.",
+    "SameVerbAndName": "Both sentences use the verb specified in Verb, with the appropriate inflection, and the name specified in Name.",
+    "Grammatical": "Both sentences are grammatical English sentences in the present tense."
+  },
+  "scorer": {
+    "Fluency": {
+      "description": "Rate how natural and easy to read both sentences are. 0 = very unnatural; 10 = fully natural. Use the lower rating if the two sentences differ.",
+      "minimum": 0,
+      "maximum": 10
+    },
+    "Plausibility": {
+      "description": "Rate how plausible the described event is in everyday life. 0 = highly implausible; 10 = highly plausible.",
+      "minimum": 0,
+      "maximum": 10
+    }
+  }
+}

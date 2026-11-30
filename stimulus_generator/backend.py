@@ -16,6 +16,8 @@ import pandas as pd
 import requests
 from requests.exceptions import RequestException, Timeout, ConnectionError as RequestsConnectionError
 
+from .assistant_cli import AssistantCliClient
+
 # Set OpenAI API key
 # openai.api_key = ""
 
@@ -531,6 +533,9 @@ def create_model_client(model_choice, settings=None):
             api_key=settings.get('api_key'),
             model_name=settings.get('modelName')
         )
+    elif model_choice == 'assistant_cli':
+        return AssistantCliClient(settings['assistant'], settings.get('modelName'),
+                                  settings.get('assistant_timeout', 90), settings.get('stop_event'))
     # elif model_choice == 'HuggingFace':
     #     api_key = settings.get('api_key')
     #     return HuggingFaceClient(api_key)
@@ -977,7 +982,7 @@ Do not include Markdown code fences or explanatory text.
 # ======================
 # 6. Main Flow Function
 # ======================
-def generate_stimuli(settings):
+def generate_stimuli(settings, *, model_client=None):
 
     stop_event = settings['stop_event']
     current_iteration = settings['current_iteration']
@@ -1001,6 +1006,8 @@ def generate_stimuli(settings):
     # Get session_update_callback function and websocket_callback function
     session_update_callback = settings.get('session_update_callback')
     websocket_callback = settings.get('websocket_callback')
+    review_item = settings.get('review_item')
+    stage_callback = settings.get('stage_callback')
 
     # Ensure progress value is correctly initialized
     with current_iteration.get_lock(), total_iterations.get_lock():
@@ -1092,7 +1099,8 @@ def generate_stimuli(settings):
 
     # Create model client using factory
     try:
-        model_client = create_model_client(model_choice, settings)
+        if model_client is None:
+            model_client = create_model_client(model_choice, settings)
         print(f"Using model: {model_choice}")
         if websocket_callback:
             websocket_callback("setup", f"Using model: {model_choice}")
@@ -1144,6 +1152,8 @@ def generate_stimuli(settings):
                 return partial_result
 
             try:
+                if stage_callback:
+                    stage_callback('generating', iteration_num + 1)
                 stimuli = agent_1_generate_stimulus(
                     model_client=model_client,
                     experiment_design=experiment_design,
@@ -1216,6 +1226,8 @@ def generate_stimuli(settings):
                     return partial_result
 
                 # Step 2: Validate stimulus
+                if stage_callback:
+                    stage_callback('validating', iteration_num + 1)
                 # Check if individual validation is enabled
                 individual_validation = settings.get(
                     'agent_2_individual_validation', False)
@@ -1318,7 +1330,6 @@ def generate_stimuli(settings):
                         if websocket_callback:
                             websocket_callback(
                                 "validator", "Ablation: Skipping Agent 2 (Validation)")
-                        update_progress(iteration_num + 1)
                         break
                 else:
                     # All validations passed
@@ -1326,7 +1337,6 @@ def generate_stimuli(settings):
                     if websocket_callback:
                         websocket_callback(
                             "validator", "All validations passed, proceeding to next step...")
-                    update_progress(iteration_num + 1)
                     break
 
             except Exception as e:
@@ -1369,6 +1379,8 @@ def generate_stimuli(settings):
 
             # Step 3: Score
             if ablation["use_agent_3"]:
+                if stage_callback:
+                    stage_callback('scoring', iteration_num + 1)
                 # Check if individual scoring is enabled
                 individual_scoring = settings.get(
                     'agent_3_individual_scoring', False)
@@ -1438,6 +1450,11 @@ def generate_stimuli(settings):
 
             # Update previous_stimuli
             previous_stimuli.append(stimuli)
+            update_progress(iteration_num + 1)
+
+            if review_item and not review_item(record):
+                stop_event.set()
+                return create_partial_result(record_list, "Stopped for researcher review.", is_error=False)
 
             # If some records have been generated, create intermediate results
             if (iteration_num + 1) % 5 == 0 or iteration_num + 1 == total_iter_value:

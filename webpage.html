@@ -47,7 +47,14 @@
             <p class="section-introduction">Fill in your experiment design and let the model generate customized stimuli.</p>
             <div class="pale-blue-section">
                 <input type="hidden" id="model_choice" name="model_choice" value="custom">
-                <div class="setup-step">
+                <div class="setup-step" id="local-assistant-step" hidden>
+                    <div class="step-heading"><h3><label for="local-assistant">Run with</label></h3></div>
+                    <div class="step-content form-group">
+                        <select id="local-assistant"><option value="">API model</option></select>
+                        <p class="model-reference-note" id="local-assistant-help" hidden>Uses the assistant signed in on this computer. Review your study below before selecting Generate stimulus.</p>
+                    </div>
+                </div>
+                <div class="setup-step" data-api-model-setting>
                     <div class="step-heading"><span class="step-number" aria-hidden="true">1</span><h3>Model</h3></div>
                     <div class="step-content">
                         <div id="model-mode-root">
@@ -87,7 +94,7 @@
                         </div>
                     </div>
                 </div>
-                <div id="custom_model_config" class="custom-model-panel">
+                <div id="custom_model_config" class="custom-model-panel" data-api-model-setting>
                     <div class="setup-step">
                         <div class="step-heading"><span class="step-number" aria-hidden="true">2</span><h3>Model Configuration</h3></div>
                         <div class="step-content model-configuration-grid">
@@ -131,7 +138,7 @@
                         </div>
                     </div>
                 </div>
-                <div class="setup-step api-key-step">
+                <div class="setup-step api-key-step" data-api-model-setting>
                     <div class="step-heading">
                         <span class="step-number" aria-hidden="true">3</span><h3><label for="api_key">API Key</label></h3>
                         <div class="tooltip info-icon" tabindex="0" aria-label="Help: API key" aria-describedby="field-help-5">
@@ -162,7 +169,7 @@
                         </nav>
                     </div>
                 </div>
-                    <div class="setup-step">
+                    <div class="setup-step" data-api-model-setting>
                         <div class="step-heading">
                             <span class="step-number" aria-hidden="true">4</span><h3>Advanced Parameters</h3>
                             <div class="tooltip info-icon" tabindex="0" aria-label="Help: Advanced parameters" aria-describedby="field-help-4">
