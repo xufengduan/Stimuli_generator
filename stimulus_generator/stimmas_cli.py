@@ -11,8 +11,6 @@ from threading import Event
 from time import monotonic, time
 
 from .assistant_cli import ADAPTERS, AssistantCliError
-from .backend import create_model_client, generate_stimuli
-from .csv_export import export_csv_bytes
 
 
 def _text(value):
@@ -59,7 +57,7 @@ def _settings(study, args, stop_event):
     elements = study.get("unique_elements", [])
     fields = list(dict.fromkeys(elements + study["fields"]))
     return {
-        "experiment_design": study["design"], "iteration": study["items"],
+        "experiment_design": study["design"], "iteration": study["items"], "batch_size": args.batch_size,
         "previous_stimuli": [{field: item[field] for field in fields} for item in study.get("examples", [])],
         "agent_1_properties": {field: {"type": "string", "description": field} for field in fields},
         "agent_2_properties": {name: {"type": "boolean", "description": description}
@@ -98,6 +96,9 @@ def _write_json(path, value):
 
 
 def _run(study, args):
+    from .backend import create_model_client, generate_stimuli
+    from .csv_export import export_csv_pair
+
     stop_event = Event()
     settings = _settings(study, args, stop_event)
     if args.review:
@@ -157,8 +158,9 @@ def _run(study, args):
                   "stimulus_fields": list(settings["agent_1_properties"]),
                   "score_fields": list(settings["agent_3_properties"]),
                   "validation_fields": list(settings["agent_2_properties"])}
-        for filename, detailed in (("materials.csv", False), ("materials.detailed.csv", True)):
-            (directory / filename).write_bytes(export_csv_bytes(dataframe, config, detailed=detailed))
+        wide, detailed = export_csv_pair(dataframe, config)
+        (directory / "materials.csv").write_bytes(wide)
+        (directory / "materials.detailed.csv").write_bytes(detailed)
     summary = {"backend": "assistant_cli", "assistant": args.assistant, "requested_model": args.model,
                "assistant_version": client.version if client else None,
                "observed_models": sorted(client.models) if client else [], "calls": client.calls if client else 0,
@@ -166,7 +168,7 @@ def _run(study, args):
                "requested_items": study["items"], "completed_items": count,
                "validated_items": validated, "fully_scored_items": fully_scored,
                "session_strategy": "new session per model call", "temperature_override": None,
-               "timeout_seconds": args.timeout, "elapsed_seconds": round(monotonic() - started, 2), "error": failure}
+               "batch_size": args.batch_size, "timeout_seconds": args.timeout, "elapsed_seconds": round(monotonic() - started, 2), "error": failure}
     _write_json(directory / "run.json", summary)
     print(json.dumps(summary, ensure_ascii=False))
     return 0 if status == "completed" else 130 if status == "stopped" else 1
@@ -182,6 +184,7 @@ def main(argv=None):
     for command in (preview, generate):
         command.add_argument("--config", required=True, type=Path)
         command.add_argument("--limit", type=int, help="Cap the batch size for a pilot.")
+    generate.add_argument("--batch-size", type=int, default=10, help="Items per model request for each agent.")
     generate.add_argument("--assistant", required=True, choices=ADAPTERS)
     generate.add_argument("--model", help="Model name accepted by the selected CLI.")
     generate.add_argument("--timeout", type=int, default=90, help="Seconds allowed for a single CLI call.")
@@ -204,6 +207,8 @@ def main(argv=None):
         if args.command == "preview":
             print(json.dumps(study, ensure_ascii=False, indent=2))
             return 0
+        if args.batch_size < 1:
+            raise ValueError("--batch-size must be positive.")
         if args.timeout < 1:
             raise ValueError("--timeout must be positive.")
         return _run(study, args)

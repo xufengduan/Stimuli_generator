@@ -58,7 +58,7 @@ sys.stderr.write("model: fake-model\\n")
 
 
 def _args(output, *extra):
-    return ["generate", "--config", str(EXAMPLE), "--assistant", "codex", "--output-dir", str(output), *extra]
+    return ["generate", "--batch-size", "1", "--config", str(EXAMPLE), "--assistant", "codex", "--output-dir", str(output), *extra]
 
 
 def test_roles_get_independent_calls_and_explicit_rejection_memory(tmp_path, fake_codex):

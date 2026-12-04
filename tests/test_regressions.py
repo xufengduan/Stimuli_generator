@@ -467,3 +467,91 @@ def test_json_object_property_drafting_preserves_requested_structure(monkeypatch
     assert 'exactly these fields' not in message
     assert 'structure requested above' in message
     assert result['criteria']['Valid'] == 'Requirement'
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_agent_requests_batch_complete_items(monkeypatch, tmp_path, reject):
+    monkeypatch.chdir(tmp_path)
+    config = settings()
+    config.update(iteration=25, batch_size=10)
+    config["agent_1_properties"]["condition_b"] = {"type": "string"}
+    calls = {"string": [], "boolean": [], "integer": []}
+    client = Mock()
+    client.get_default_params.return_value = {}
+
+    def respond(prompt, properties, params):
+        kind = next(iter(properties.values()))["type"]
+        size = len(properties) // (2 if kind == "string" else 1)
+        calls[kind].append(size)
+        if kind == "string":
+            return {key: f"{len(calls[kind])}_{key}" for key in properties}
+        if kind == "boolean":
+            return {key: not (reject and len(calls[kind]) == 1 and key == "item_2_ok")
+                    for key in properties}
+        return dict.fromkeys(properties, 6)
+
+    client.generate_completion.side_effect = respond
+    rows, _ = backend.generate_stimuli(config, model_client=client)
+    assert len(rows) == 25
+    expected = [10, 10, 6 if reject else 5]
+    assert calls["string"] == calls["boolean"] == expected
+    assert calls["integer"] == ([9, 10, 6] if reject else expected)
+    assert all(set(item) == {"text", "condition_b"} for item in rows.stimulus_content)
+    assert all(scores == {"quality": 6} for scores in rows.scores)
+
+
+def test_failed_candidate_releases_shared_value_and_skips_later_criteria():
+    config = settings()
+    config.update(iteration=2, batch_size=2, agent_2_individual_validation=True)
+    config['agent_2_properties']['second'] = {'type': 'boolean'}
+    config['agent_1_properties']['verb'] = {'type': 'string'}
+    model = Mock()
+    model.get_default_params.return_value = {}
+    model.generate_completion.side_effect = [
+        {'item_1_text': 'bad', 'item_1_verb': 'read', 'item_2_text': 'good', 'item_2_verb': 'READ'},
+        {'item_1_ok': False, 'item_2_ok': True}, {'item_2_second': True}, {'item_2_quality': 5},
+        {'text': 'replacement', 'verb': 'paint'}, {'ok': True}, {'second': True}, {'quality': 6},
+    ]
+    result, _ = backend.generate_stimuli(config, model_client=model)
+    assert [row['text'] for row in result.stimulus_content] == ['good', 'replacement']
+    assert list(model.generate_completion.call_args_list[2].args[1]) == ['item_2_second']
+    assert list(model.generate_completion.call_args_list[3].args[1]) == ['item_2_quality']
+    assert model.generate_completion.call_count == 8
+
+
+def test_retry_of_same_submission_runs_once_after_completion_and_reload(client, monkeypatch):
+    dataframe = pd.DataFrame([{'stimulus_content': {'text': 'result'}}])
+    worker = Mock(return_value=(dataframe, 'result.csv'))
+    monkeypatch.setattr(web, 'generate_stimuli', worker)
+    data = {'requestId': 'local-test-1', 'iteration': 1, 'experimentDesign': 'design', 'modelChoice': 'GPT-4o'}
+    endpoint = '/idempotent/generate_stimulus'
+    assert client.post(endpoint, json=data).status_code == 200
+    web.active_sessions['idempotent']['generation_thread'].join(5)
+    web.active_sessions.clear()
+    assert client.post(endpoint, json=data).status_code == 200
+    assert worker.call_count == 1
+    assert client.post(endpoint, json={**data, 'requestId': 'local-test-2'}).status_code == 200
+    web.active_sessions['idempotent']['generation_thread'].join(5)
+    assert client.post(endpoint, json=data).status_code == 409
+    assert worker.call_count == 2
+
+
+def reject_credentials():
+    raise backend.ModelRequestRejected('HTTP 401')
+
+
+def test_terminal_provider_rejection_survives_process_boundary():
+    with pytest.raises(backend.ModelRequestRejected, match='401'):
+        backend.call_with_timeout(reject_credentials, (), {}, 5)
+
+
+def test_partial_results_preserve_terminal_provider_error():
+    config = settings()
+    config['iteration'] = 2
+    model = Mock()
+    model.get_default_params.return_value = {}
+    model.generate_completion.side_effect = [{'text': 'one'}, {'ok': True}, {'quality': 5},
+                                            backend.ModelRequestRejected('HTTP 403')]
+    frame, _ = backend.generate_stimuli(config, model_client=model)
+    assert len(frame) == 1 and 'HTTP 403' in frame.iloc[0]['error_message']
+    assert model.generate_completion.call_count == 4

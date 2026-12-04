@@ -449,18 +449,23 @@ Stimuli across conditions should be matched for [properties to control, e.g., le
             <div class="pale-blue-section">
                 <div class="output-controls">
                     <div class="form-group">
+                        <label for="batch_size">Batch size</label>
+                        <input type="text" id="batch_size" inputmode="numeric" value="10">
+                        <p class="description-text">Items processed together per model request by each agent.</p>
+                    </div>
+                    <div class="form-group">
                         <div class="label-container">
                             <label for="iteration">The number of items</label>
                             <div class="tooltip info-icon" tabindex="0" aria-label="Help: The number of items" aria-describedby="field-help-12">
                                 <span class="info-icon-inner" aria-hidden="true">i</span>
                                 <div class="tooltip-text markdown-content" id="field-help-12" role="tooltip">
                                     <h3>Number of items</h3>
-                                    <p>Enter a <strong>positive integer</strong>, such as <code>50</code>.</p>
+                                    <p>Enter the total number of items to generate across all batches.</p>
                                     <p>Each item is one complete set of the stimulus components you defined, including the content for its experimental conditions.</p>
                                 </div>
                             </div>
                         </div>
-                        <input type="text" id="iteration" placeholder="e.g. 50">
+                        <input type="text" id="iteration" inputmode="numeric" required value="10">
                     </div>
                     <div class="button-container">
                         <button id="generate_button"><i class="fas fa-play" aria-hidden="true"></i> Generate stimulus</button>

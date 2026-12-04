@@ -94,74 +94,7 @@ const RESTART_INTERVAL = 172000; // 172000 seconds (47.7 hours)
 const COUNTDOWN_DURATION = 1200; // 20 minutes in seconds (20 * 60 = 1200)
 
 // Prompt template for AutoGenerate properties
-const autoGeneratePromptTemplate = `Based on the experimental design and the example stimuli provided below, please complete the following tasks:
-1. Identify the experimental conditions associated with each stimulus.
-2. Specify the requirements that each stimulus must fulfill according to the design constraints.
-3. Propose scoring dimensions that should be used to evaluate the quality of each stimulus item.
 
-<Example>
-Experimental Design:
-This experiment investigates whether individuals tend to prefer shorter words in predictive linguistic contexts.
-Each stimulus item consists of a word pair and two sentence contexts:
-- The two words differ in length, with the shorter being an abbreviation of the longer. They are semantically equivalent and commonly used interchangeably in everyday English (e.g., chimp/chimpanzee, math/mathematics, TV/television).
-- Word pairs that form common multi-word expressions (e.g., final exam) are excluded.
-- The target word is omitted at the end of both sentence contexts:
-- One is a neutral context, which does not predict the target word.
-- The other is a supportive context, which strongly predicts the target word.
-- Both contexts are matched in length and plausibility.
-
-Stimuli Examples:
-- Stimulus 1:
-word_pair: math / mathematics
-neutral_context: Susan introduced herself as someone who loved…
-supportive_context: Susan was very bad at algebra, so she hated…
-- Stimulus 2:
-word_pair: bike / bicycle
-neutral_context: Last week John finally bought himself a…
-supportive_context: For commuting to work, John got a new…
-
-Expected Response Format:
-Components:
-["word_pair", "neutral_context", "supportive_context"]
-
-Requirements:
-{
-  "Synonymy": "Do the two words convey the same meaning?",
-  "Abbreviation": "Is the shorter word an abbreviation of the longer word?",
-  "Shared morpheme": "Do both words share a common morpheme?",
-  "Not Phrase": "Is neither word part of a multi-word phrase?",
-  "Real Word": "Are both words attested and used in natural English?",
-  "Short-Long Order": "Is the shorter word listed first in the pair?",
-  "Neutral Context Unpredictive": "Is the neutral context truly non-predictive of the target word?",
-  "Supportive Context Predictive": "Does the supportive context reliably elicit the target word?"
-}
-
-Scoring Dimensions:
-{
-  "unpredictability_neutral": "Degree to which the neutral context fails to predict the target (higher = more unpredictable; from 0 to 10)",
-  "predictability_supportive": "Degree to which the supportive context cues the target (higher = more predictable; from 0 to 10)",
-  "word_pair_frequency": "Frequency with which the two words are used interchangeably(higher = more frequent; from 0 to 10)",
-  "word_frequency_short": "Corpus frequency of the short word(higher = more frequent; from 0 to 10)",
-  "word_frequency_long": "Corpus frequency of the long word(higher = more frequent; from 0 to 10)",
-  "neutral_context_plausibility": "Realism and coherence of the neutral context(higher = more plausible; from 0 to 10)",
-  "supportive_context_plausibility": "Realism and coherence of the supportive context(higher = more plausible; from 0 to 10)"
-}
-</Example>
-
-Task for New Experiment
-Experimental Design:
-{Experimental design}
-
-Example Stimuli:
-{Example stimuli}
-
-Your Task:
-Using the format illustrated above, please:
-1. Identify the conditions represented in each stimulus item.
-2. List the requirements for a valid stimulus pair in this experiment.
-3. Propose a set of scoring dimensions to evaluate stimulus quality and conformity to design.
-4. A valid stimulus must meet all the listed requirements. That is, each requirement must evaluate to TRUE. Stimuli that violate any single requirement are to be considered non-compliant with the experimental design.
-5. Response me based on the expected format, without any introductary words.`;
 
 // Initialise WebSocket connection
 function initializeSocket() {
@@ -915,12 +848,13 @@ function selectInferenceBackend() {
 function loadStudyExample(study) {
     const design = document.getElementById('experiment_design');
     const elements = new Set(study.unique_elements);
-    itemsContainer.replaceChildren(...study.examples.map(example => {
+    const examples = study.examples?.length ? study.examples : [{}];
+    itemsContainer.replaceChildren(...examples.map(example => {
         const item = createExampleItem();
         for (const kind of ['condition', 'element']) {
             const fields = study.fields.filter(field => elements.has(field) === (kind === 'element'));
             item.querySelector(`[data-example-kind="${kind}"] tbody`).replaceChildren(
-                ...fields.map(field => createExampleRow(field, example[field])));
+                ...fields.map(field => createExampleRow(field, example[field] ?? '')));
         }
         return item;
     }));
@@ -928,7 +862,6 @@ function loadStudyExample(study) {
     design.value = study.design;
     fillValidatorTable(study.validator);
     fillScorerTable(study.scorer);
-    document.getElementById('iteration').value = study.items;
     document.getElementById('agent2_individual_validation').checked = Boolean(study.individual_validation);
     document.getElementById('agent3_individual_scoring').checked = Boolean(study.individual_scoring);
 }
@@ -938,19 +871,37 @@ async function initializeLocalAssistants() {
         const response = await fetch('/local_assistant_options');
         if (!response.ok) return;
         const {assistants, example} = await response.json();
-        if (!assistants.length) return;
-        const labels = {codex: 'Codex (local sign-in)', codebuddy: 'CodeBuddy (local sign-in)'};
-        for (const name of assistants) localAssistant.add(new Option(labels[name] || name, name));
-        document.getElementById('local-assistant-step').hidden = false;
-        localAssistant.addEventListener('change', selectInferenceBackend);
+        if (assistants.length) {
+            const labels = {codex: 'Codex (local sign-in)', codebuddy: 'CodeBuddy (local sign-in)'};
+            for (const name of assistants) localAssistant.add(new Option(labels[name] || name, name));
+            document.getElementById('local-assistant-step').hidden = false;
+            localAssistant.addEventListener('change', selectInferenceBackend);
+        }
 
-        if (!example) return;
-        if (new URLSearchParams(window.location.search).get('study') === 'active-passive') {
-            localAssistant.value = assistants[0];
-            selectInferenceBackend();
-            loadStudyExample({...example, items: 2});
+        const preset = new URLSearchParams(window.location.search).get('study');
+        if (preset === 'review') {
+            const reviewResponse = await fetch(getApiUrl('review_config'));
+            if (!reviewResponse.ok) throw new Error('Review settings unavailable');
+            const review = await reviewResponse.json();
+            itemsContainer.dataset.schemaOnly = String(!review.study.examples?.length);
+            loadStudyExample(review.study);
+            document.getElementById('iteration').value = review.study.items;
+            document.getElementById('batch_size').value = review.batch_size;
+            if (assistants.includes(review.assistant)) {
+                localAssistant.value = review.assistant;
+                selectInferenceBackend();
+            }
+        } else if (example && preset === 'active-passive') {
+            if (assistants.length) {
+                localAssistant.value = assistants[0];
+                selectInferenceBackend();
+            }
+            loadStudyExample(example);
         }
     } catch (error) {
+        if (new URLSearchParams(window.location.search).get('study') === 'review') {
+            alert('Could not load this study. Ask the agent to reopen its review form.');
+        }
         console.debug('Local assistant options unavailable', error);
     }
 }
@@ -1259,6 +1210,9 @@ function initializeExampleItems() {
 
 function validateExampleItems() {
     const fieldKinds = new Map();
+    const schemaOnly = itemsContainer.dataset?.schemaOnly === 'true' &&
+        itemsContainer.children.length === 1 && Array.from(itemsContainer.querySelectorAll('.example-value'))
+            .every(input => !input.value.trim());
     for (const [index, item] of Array.from(itemsContainer.children).entries()) {
         const names = new Set();
         for (const kind of ['element', 'condition']) {
@@ -1266,7 +1220,7 @@ function validateExampleItems() {
                 const name = row.querySelector('.example-name').value.trim();
                 const value = row.querySelector('.example-value').value.trim();
                 if (kind === 'element' && !name && !value) continue;
-                if (!name || !value) {
+                if (!name || (!value && !schemaOnly)) {
                     alert(`Fill in both ${kind === 'condition' ? 'Condition and Example stimulus' : 'Element and Value'} in Item ${index + 1}.`);
                     (!name ? row.querySelector('.example-name') : row.querySelector('.example-value')).focus();
                     return false;
@@ -1297,7 +1251,7 @@ function collectExampleStimuli() {
 }
 
 function collectItemsData() {
-    return collectExampleStimuli();
+    return collectExampleStimuli().filter(item => Object.keys(item).length);
 }
 
 function collectGeneratorConfiguration() {
@@ -1499,6 +1453,7 @@ function validateInputs() {
     if (selectedModel !== 'assistant_cli' && !validateAdvancedParameters()) return false;
     const apiKey = document.getElementById('api_key').value.trim();
     const iteration = document.getElementById('iteration').value.trim();
+    const batchSize = document.getElementById('batch_size').value.trim();
     const experimentDesign = document.getElementById('experiment_design').value.trim();
 
     // Check if a model is selected
@@ -1593,8 +1548,11 @@ function validateInputs() {
         }
     }
 
-    // Check if Iteration is a positive integer
-    if (!/^\d+$/.test(iteration) || parseInt(iteration, 10) <= 0) {
+    if (!/^\d+$/.test(batchSize) || !Number.isSafeInteger(Number(batchSize)) || Number(batchSize) < 1) {
+        alert("'Batch size' must be a positive integer!");
+        return false;
+    }
+    if (!/^\d+$/.test(iteration) || !Number.isSafeInteger(Number(iteration)) || Number(iteration) < 1) {
         alert("'The number of items' must be a positive integer!");
         return false;
     }
@@ -1696,6 +1654,7 @@ function startGeneration() {
         }
     });
 
+    const batchSize = Number(document.getElementById('batch_size').value);
     const settings = {
         agent1Properties: JSON.stringify(agent1Properties),
         avoidDuplicationFields: generatorConfiguration.avoidDuplicationFields,
@@ -1704,7 +1663,9 @@ function startGeneration() {
         modelChoice: document.getElementById('model_choice').value,
         experimentDesign: document.getElementById('experiment_design').value,
         previousStimuli: previousStimuli,
-        iteration: parseInt(document.getElementById('iteration').value),
+        iteration: Number(document.getElementById('iteration').value),
+        batchSize,
+        requestId: Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join(''),
         agent2IndividualValidation: document.getElementById('agent2_individual_validation').checked,
         agent3IndividualScoring: document.getElementById('agent3_individual_scoring').checked
     };
@@ -1728,13 +1689,14 @@ function startGeneration() {
     }
 
     // Add request timeout control
-    const fetchWithTimeout = (url, options, timeout = 10000) => {
-        return Promise.race([
-            fetch(url, options),
-            new Promise((_, reject) =>
-                setTimeout(() => reject(new Error('Request timed out')), timeout)
-            )
-        ]);
+    const fetchWithTimeout = async (url, options, timeout) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeout);
+        try {
+            return await fetch(url, {...options, signal: controller.signal});
+        } finally {
+            clearTimeout(timer);
+        }
     };
 
     // Add retry counter
@@ -1988,12 +1950,13 @@ clearButton.addEventListener('click', () => {
         'agent3_properties',
         'api_key',
         'iteration',
+        'batch_size',
         'experiment_design'
     ];
     textAreas.forEach(id => {
         const element = document.getElementById(id);
         if (element) {
-            element.value = id === 'experiment_design' ? element.defaultValue : '';
+            element.value = ['experiment_design', 'iteration', 'batch_size'].includes(id) ? element.defaultValue : '';
         }
     });
 
@@ -2164,7 +2127,7 @@ function enableAllElements() {
 }
 
 // Modify AutoGenerate button click event
-autoGenerateButton.addEventListener('click', function () {
+autoGenerateButton.addEventListener('click', async function () {
     // First validate inputs
     if (!validateAutoGenerateInputs()) {
         return;
@@ -2183,9 +2146,23 @@ autoGenerateButton.addEventListener('click', function () {
     const experimentDesign = document.getElementById('experiment_design').value.trim();
 
     // Build prompt, replace placeholders
-    let prompt = autoGeneratePromptTemplate
-        .replace('{Experimental design}', experimentDesign)
-        .replace('{Example stimuli}', JSON.stringify(exampleStimuli, null, 2));
+    let prompt;
+    try {
+        const response = await fetch('/static/auto-generate-properties.txt');
+        if (!response.ok) throw new Error('Could not load the property-generation prompt.');
+        const inputs = {
+            '{Experimental design}': experimentDesign,
+            '{Example stimuli}': JSON.stringify(exampleStimuli, null, 2)
+        };
+        prompt = (await response.text()).trimEnd().replace(
+            /\{Experimental design\}|\{Example stimuli\}/g, key => inputs[key]);
+    } catch (error) {
+        enableAllElements();
+        autoGenerateButton.disabled = false;
+        autoGenerateButton.innerText = 'Auto-generate properties';
+        alert(error.message);
+        return;
+    }
 
     // Record used model and built prompt
     const selectedModel = modelChoice.value;
