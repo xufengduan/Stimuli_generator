@@ -197,7 +197,7 @@ For a first run, leave **Individual Criteria Validation** and **Individual Aspec
 <a id="step-5-output"></a>
 ## Step 5: Generate and download
 
-1. Under **Output → The number of items**, enter `5` for a small first run.
+1. Under **Output**, enter the required total in **The number of items** (for example, 5). **Batch size** controls how many complete items each agent processes per request and defaults to 10.
 2. Click **Generate stimulus** and keep the page open while it runs.
 3. Follow the progress and the **Generator**, **Validator**, and **Scorer** panels in **Agent Logs**. Rejected proposals may be regenerated before an item is accepted.
 4. When the run finishes, the app initiates a **wide CSV download**. In **Output → Generation history**, click a record to download it again, or **Detailed CSV** for validation results and generation diagnostics. Open the files in Excel, R, SPSS, or another analysis tool.
@@ -418,7 +418,7 @@ Advanced Parameters 也不需要自己写 JSON：`max_tokens = 2000` 是一次�
 
 ### 6. 先生成 5 个 Item，再下载检查
 
-1. 在 **Output → The number of items** 填 `5`。这表示生成 5 组新材料，也就是本例的 5 对主被动句，共 10 个句子。
+1. 在 **Output → The number of items** 填写必填的材料总数，例如 5。**Batch size** 控制每个 Agent 每次调用处理多少条完整材料，默认 10。
 2. 点击 **Generate stimulus**，保持页面打开。下方 **Agent Logs** 可以看到生成、检查、评分和重试的过程。
 3. 完成后网页会自动下载默认宽表 CSV。在 **Output → Generation history** 中点击记录可以再次下载，点击 **Detailed CSV** 下载详细版。用 Excel、R 或 SPSS 打开。
 4. 逐条检查内容与评分，再决定是否扩大生成数量。生成一条材料可能需要多次模型调用，先看小批量结果和平台用量，再运行整套材料。
@@ -490,6 +490,32 @@ py -3.11 -m venv .venv
 Then run the same `python -m pip install -e .` and `stimulus-generator webui --host 127.0.0.1` commands. Keep the terminal open and visit [http://127.0.0.1:5001](http://127.0.0.1:5001) in your browser. Press `Ctrl+C` in the terminal to stop the server.
 
 The command name remains `stimulus-generator` although the interface is called **StimMAS**. You can also launch it with `python run.py webui --host 127.0.0.1`. To use another port, append `--port 5002` and open `http://127.0.0.1:5002`.
+
+### Local batches using Codex or CodeBuddy
+
+The [StimMAS plugin](plugins/stimmas) is **under development**. Version 0.4.3 supports reviewing a study in a local web form or running stimulus generation, validation, and scoring automatically.
+
+Sign in to your installed `codex` or `codebuddy` CLI. StimMAS uses the CLI's existing model access and sends every generation, validation, or scoring request in a fresh session.
+
+Run `stimulus-generator web` to open the original research form with local assistant support. The [active/passive example](http://127.0.0.1:5051/?study=active-passive) fills the editable design, example items, criteria, and ratings before you select **Generate stimulus**.
+
+```bash
+stimulus-generator preview --config examples/active-passive.json
+stimulus-generator generate --config examples/active-passive.json \
+  --assistant codex --limit 2 --review --output-dir outputs/active-passive-pilot
+```
+
+`preview` makes zero model calls. `--review` pauses before generation and after each scored item. Stop at a review prompt or press Ctrl+C to save completed items. Edit a copy of the study JSON to change the design, criteria, or scoring scales. Each run writes `study.json`, `run.json` and, when it has completed items, both CSV variants. Select `--assistant codebuddy` to use CodeBuddy's own login.
+
+For local desktop integration, install `python -m pip install -e '.[mcp]'`. Register `python -m stimulus_generator.stimmas_mcp --output-root /absolute/path/to/stimmas-results` as a stdio MCP server in [Codex](https://learn.chatgpt.com/guides/best-practices#use-mcps-for-external-context) or [WorkBuddy](https://open.workbuddy.cn/docs/connector). Use the absolute path to the Python executable with StimMAS installed. The [StimMAS Skill](plugins/stimmas/skills/stimmas/SKILL.md) supports both reviewing a proposed study before generation and running explicitly delegated auto research.
+
+The repo-local Codex marketplace uses `~/.local/share/stimmas/venv/bin/python` on macOS and Linux. Install this checkout with the `mcp` extra into that environment, then run `codex plugin marketplace add /absolute/path/to/this/checkout` and `codex plugin add stimmas@stimmas-local`.
+
+The plugin and web form share the **Auto-generate properties** prompt. A plugin preview includes the study design, complete example items, **Components**, **Requirements**, and **Scoring Dimensions**. Provide examples or let the agent propose examples for your study. See the [original web prompt and worked example](static/auto-generate-properties.txt).
+
+For a new generation request, the agent asks whether to open the editable frontend or run fully automatically. A choice already stated in the request is used directly. In frontend mode, review the prefilled study and select **Generate stimulus** to run it. In automatic mode, the agent runs and monitors the batch. Design-only and status requests keep their own workflows.
+
+Each agent processes up to `batch_size` complete items per model request (default 10). The study item count sets the total. Each item includes all its conditions. Only accepted items advance to scoring. A pilot `limit` reduces the total.
 
 ### Frontend development and checks
 

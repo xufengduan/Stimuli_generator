@@ -16,6 +16,8 @@ import pandas as pd
 import requests
 from requests.exceptions import RequestException, Timeout, ConnectionError as RequestsConnectionError
 
+from .assistant_cli import AssistantCliClient
+
 # Set OpenAI API key
 # openai.api_key = ""
 
@@ -24,11 +26,18 @@ from requests.exceptions import RequestException, Timeout, ConnectionError as Re
 # Use multiprocessing to implement real timeout mechanism
 
 
+class ModelRequestRejected(RuntimeError):
+    """The provider rejected this request. Repeating it cannot resolve the cause."""
+
+
 def _timeout_target(queue, func, args, kwargs):
     """multiprocessing target function, must be defined at module level to be pickled"""
     try:
         result = func(*args, **kwargs)
         queue.put(('success', result))
+    except (ModelRequestRejected, openai.error.AuthenticationError, openai.error.PermissionError,
+            openai.error.InvalidRequestError) as error:
+        queue.put(('rejected', str(error)))
     except Exception as e:
         tb = traceback.format_exc()
         print(f"Exception in subprocess:\n{tb}")
@@ -49,6 +58,8 @@ def call_with_timeout(func, args, kwargs, timeout_seconds=60):
                 return {"error": f"API call timed out after {timeout_seconds} seconds"}
             try:
                 result_type, result = result_queue.get(timeout=min(0.1, remaining))
+                if result_type == 'rejected':
+                    raise ModelRequestRejected(result)
                 return result if result_type == 'success' else {"error": result}
             except queue.Empty:
                 if not process.is_alive():
@@ -94,6 +105,8 @@ def post_public_json(api_url, headers, data):
         response = pool.request('POST', target, body=json.dumps(data).encode('utf-8'),
                                 headers={**headers, 'Host': parsed.netloc},
                                 redirect=False, retries=False, preload_content=False)
+        if response.status in (400, 401, 402, 403, 404, 405, 413, 415, 422):
+            raise ModelRequestRejected(f"Model provider rejected the request (HTTP {response.status}).")
         if not 200 <= response.status < 300:
             raise RequestException(f"API returned HTTP {response.status}; redirects are not permitted")
         body = response.read(8 * 1024 * 1024 + 1)
@@ -531,6 +544,9 @@ def create_model_client(model_choice, settings=None):
             api_key=settings.get('api_key'),
             model_name=settings.get('modelName')
         )
+    elif model_choice == 'assistant_cli':
+        return AssistantCliClient(settings['assistant'], settings.get('modelName'),
+                                  settings.get('assistant_timeout', 90), settings.get('stop_event'))
     # elif model_choice == 'HuggingFace':
     #     api_key = settings.get('api_key')
     #     return HuggingFaceClient(api_key)
@@ -541,24 +557,14 @@ def create_model_client(model_choice, settings=None):
 # ======================
 # 5. Unified Agent Functions
 # ======================
-def check_stimulus_repetition(new_stimulus_dict, previous_stimuli_list):
-    """
-    If the value of any key (dimension) in new_stimulus_dict is exactly the same as the corresponding value in any stimulus in previous_stimuli_list, it is considered a repetition.
-    """
-    for existing_stimulus in previous_stimuli_list:
-        for key, new_value in new_stimulus_dict.items():
-            # If the key exists in existing_stimulus and the values are the same, it is considered a repetition
-            if key in existing_stimulus:
-                try:
-                    existing_val = str(existing_stimulus[key]).lower()
-                    new_val = str(new_value).lower()
-                    if existing_val == new_val:
-                        return True
-                except (AttributeError, TypeError):
-                    # Skip comparison if values can't be converted to string
-                    continue
+def stimulus_values(item):
+    """Match the historical per-field, case-insensitive repetition rule."""
+    return {(field, str(value).lower()) for field, value in item.items()}
 
-    return False
+
+def check_stimulus_repetition(new_stimulus_dict, previous_stimuli_list):
+    values = stimulus_values(new_stimulus_dict)
+    return any(not values.isdisjoint(stimulus_values(item)) for item in previous_stimuli_list)
 
 
 def agent_1_generate_stimulus(
@@ -602,6 +608,9 @@ def agent_1_generate_stimulus(
         if "error" in result:
             return {"stimulus": "ERROR/ERROR"}
 
+        if (not isinstance(result, dict) or set(result) != set(properties)
+                or not all(isinstance(value, str) and value.strip() for value in result.values())):
+            return {"stimulus": "ERROR/ERROR"}
         return result
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         print(f"Error parsing response in agent_1_generate_stimulus: {e}")
@@ -977,14 +986,89 @@ Do not include Markdown code fences or explanatory text.
 # ======================
 # 6. Main Flow Function
 # ======================
-def generate_stimuli(settings):
+
+def process_agent_batch(client, settings, count, history, accepted_values, rejected, stage):
+    """Return one (stimulus, verdict, scores) tuple per candidate in input order."""
+    design = settings['experiment_design']
+    fields = settings['agent_1_properties']
+    criteria = settings['agent_2_properties']
+    scales = settings['agent_3_properties']
+    stop = settings['stop_event']
+    flags = settings.get('ablation', {})
+    indices = list(range(count))
+
+    def request(prompt, properties, slots, params):
+        # Flat, typed fields work with every supported provider and assistant CLI.
+        schema = {f"item_{i + 1}_{field}": spec for i in slots for field, spec in properties.items()}
+        if not schema or stop.is_set():
+            return {}
+        response = client.generate_completion(prompt, schema, params)
+        if not isinstance(response, dict) or 'error' in response:
+            return {}
+        return {i: {field: response.get(f"item_{i + 1}_{field}") for field in properties} for i in slots}
+
+    stage('generating')
+    prompt = AGENT_1_PROMPT_TEMPLATE.replace("Generate one stimulus item", f"Generate {count} distinct stimulus items").format(
+        experiment_design=design, previous_stimuli=history, rejected_stimuli=rejected,
+        generation_requirements="Include every condition in each numbered item. Keep items distinct within this batch.")
+    generated = request(prompt, fields, indices, settings.get('params'))
+    rows = [generated.get(i, {}) for i in indices]
+    verdicts = [{} for _ in indices]
+    scores = [{} for _ in indices]
+    eligible = []
+    for i, row in enumerate(rows):
+        if not row or not all(isinstance(v, str) and v.strip() for v in row.values()):
+            rows[i] = {'stimulus': 'ERROR/ERROR'}
+        elif not flags.get('use_agent_2', True) or accepted_values.isdisjoint(stimulus_values(row)):
+            eligible.append(i)
+
+    def evaluate(slots, properties, individual, instruction, validate, output, stop_on_failure=False):
+        if not slots:
+            return
+        params = dict(client.get_default_params(), temperature=0)
+        groups = [{key: spec} for key, spec in properties.items()] if individual else [properties]
+        for group in groups:
+            if not slots or stop.is_set():
+                break
+            inputs = {f"item_{i + 1}": rows[i] for i in slots}
+            prompt = (f"{instruction} for each numbered item independently. Keep its number in each response field.\n"
+                      f"Design: {design}\nItems: {json.dumps(inputs, ensure_ascii=False)}\n"
+                      f"Criteria and scales: {json.dumps(group, ensure_ascii=False)}")
+            answers = request(prompt, group, slots, params)
+            for i in slots:
+                output[i].update(validate(answers.get(i, {}), group))
+            if stop_on_failure and individual:
+                slots = [i for i in slots if 'error' not in output[i] and all(output[i].values())]
+
+    passed = eligible
+    if eligible and flags.get('use_agent_2', True) and not stop.is_set():
+        stage('validating')
+        evaluate(eligible, criteria, settings.get('agent_2_individual_validation'),
+                 'Check every required criterion', validate_boolean_result, verdicts, stop_on_failure=True)
+        passed = []
+        batch_values = set()
+        for i in eligible:
+            if 'error' in verdicts[i] or not all(verdicts[i].values()):
+                continue
+            values = stimulus_values(rows[i])
+            if batch_values.isdisjoint(values):
+                passed.append(i)
+                batch_values.update(values)
+    if passed and flags.get('use_agent_3', True) and not stop.is_set():
+        stage('scoring')
+        evaluate(passed, scales, settings.get('agent_3_individual_scoring'),
+                 'Rate every requested dimension within its inclusive scale', validate_scores, scores)
+    return list(zip(rows, verdicts, scores))
+
+
+def generate_stimuli(settings, *, model_client=None):
 
     stop_event = settings['stop_event']
     current_iteration = settings['current_iteration']
     total_iterations = settings['total_iterations']
     experiment_design = settings['experiment_design']
-    previous_stimuli = settings['previous_stimuli'] if settings['previous_stimuli'] else [
-    ]
+    previous_stimuli = list(settings['previous_stimuli'] or [])
+    accepted_values = {value for item in previous_stimuli for value in stimulus_values(item)}
     model_choice = settings.get('model_choice', 'GPT-4o')
 
     ablation = settings.get('ablation', {
@@ -1001,14 +1085,15 @@ def generate_stimuli(settings):
     # Get session_update_callback function and websocket_callback function
     session_update_callback = settings.get('session_update_callback')
     websocket_callback = settings.get('websocket_callback')
+    review_item = settings.get('review_item')
+    stage_callback = settings.get('stage_callback')
 
     # Ensure progress value is correctly initialized
     with current_iteration.get_lock(), total_iterations.get_lock():
         current_iteration.value = 0
         total_iterations.value = settings['iteration']
-        # Immediately send correct initial progress
-        if session_update_callback:
-            session_update_callback()
+    if session_update_callback:
+        session_update_callback()
 
     # Check stop event at each critical point
     def check_stop(message="Generation stopped by user."):
@@ -1035,6 +1120,7 @@ def generate_stimuli(settings):
             df['batch_id'] = unique_id
             df['total_iterations'] = total_iterations.value
             df['stopped_by_user'] = not is_error
+            df['error_message'] = message if is_error else ''
             df['error_occurred'] = is_error
             df['message'] = message
             df['completed_iterations'] = len(record_list)
@@ -1092,7 +1178,8 @@ def generate_stimuli(settings):
 
     # Create model client using factory
     try:
-        model_client = create_model_client(model_choice, settings)
+        if model_client is None:
+            model_client = create_model_client(model_choice, settings)
         print(f"Using model: {model_choice}")
         if websocket_callback:
             websocket_callback("setup", f"Using model: {model_choice}")
@@ -1113,13 +1200,16 @@ def generate_stimuli(settings):
 
         with current_iteration.get_lock(), total_iterations.get_lock():
             current_value = min(completed_iterations, total_iterations.value)
-            if current_value > current_iteration.value:
-                current_iteration.value = current_value
-                if session_update_callback:
-                    session_update_callback()
+            if current_value <= current_iteration.value:
+                return
+            current_iteration.value = current_value
+        if session_update_callback:
+            session_update_callback()
 
     # Get actual total iterations
     total_iter_value = total_iterations.value
+    pending = []
+    batch_size = settings.get("batch_size", 1)
     for iteration_num in range(total_iter_value):
         stopped, partial_result = check_stop_and_return()
         if stopped:
@@ -1137,23 +1227,37 @@ def generate_stimuli(settings):
         validation_start = validation_fails
         while True:
             attempt_count += 1
-            if attempt_count > 50:
+            if attempt_count > 50 and not pending:
                 return create_partial_result(record_list, "Generation failed after 50 attempts; check model credentials and responses.")
             stopped, partial_result = check_stop_and_return()
             if stopped:
                 return partial_result
 
             try:
-                stimuli = agent_1_generate_stimulus(
-                    model_client=model_client,
-                    experiment_design=experiment_design,
-                    previous_stimuli=previous_stimuli,
-                    properties=agent_1_properties,
-                    rejected_stimuli=rejected_stimuli_memory,
-                    prompt_template=AGENT_1_PROMPT_TEMPLATE,
-                    params=custom_params,
-                    stop_event=stop_event
-                )
+                count = min(batch_size, total_iter_value - iteration_num)
+                if not pending and count > 1:
+                    def report_stage(name):
+                        if stage_callback:
+                            stage_callback(name, iteration_num + 1)
+                    pending = process_agent_batch(model_client, settings, count, previous_stimuli,
+                                                  accepted_values, rejected_stimuli_memory, report_stage)
+                    pending.reverse()
+                batched = bool(pending)
+                if batched:
+                    stimuli, validation_result, scores = pending.pop()
+                else:
+                    if stage_callback:
+                        stage_callback('generating', iteration_num + 1)
+                    stimuli = agent_1_generate_stimulus(
+                        model_client=model_client,
+                        experiment_design=experiment_design,
+                        previous_stimuli=previous_stimuli,
+                        properties=agent_1_properties,
+                        rejected_stimuli=rejected_stimuli_memory,
+                        prompt_template=AGENT_1_PROMPT_TEMPLATE,
+                        params=custom_params,
+                        stop_event=stop_event
+                    )
 
                 if isinstance(stimuli, dict) and stimuli.get('stimulus') == 'STOPPED':
                     stopped, partial_result = check_stop_and_return(
@@ -1183,13 +1287,14 @@ def generate_stimuli(settings):
 
                 # Step 1.5: Check if stimulus already exists
 
-                if check_stimulus_repetition(stimuli, previous_stimuli):
+                values = stimulus_values(stimuli)
+                if not accepted_values.isdisjoint(values):
                     repetition_count += 1
                     current_retry_count += 1
 
                     # Add retry limit to avoid infinite loops (but never accept duplicates)
                     max_repetition_retries = 50
-                    if current_retry_count > max_repetition_retries:
+                    if current_retry_count > max_repetition_retries and not pending:
                         error_msg = f"Failed to generate unique stimulus after {max_repetition_retries} attempts. Consider adjusting experiment design or reducing target count."
                         print(error_msg)
                         if websocket_callback:
@@ -1216,34 +1321,39 @@ def generate_stimuli(settings):
                     return partial_result
 
                 # Step 2: Validate stimulus
+                if stage_callback and not batched:
+                    stage_callback('validating', iteration_num + 1)
                 # Check if individual validation is enabled
                 individual_validation = settings.get(
                     'agent_2_individual_validation', False)
 
-                if individual_validation:
-                    if websocket_callback:
-                        websocket_callback(
-                            "validator", f"Using individual validation mode - checking {len(agent_2_properties)} criteria...")
-                    validation_result = agent_2_validate_stimulus_individual(
-                        model_client=model_client,
-                        new_stimulus=stimuli,
-                        experiment_design=experiment_design,
-                        properties=agent_2_properties,
-                        stop_event=stop_event,
-                        websocket_callback=websocket_callback
-                    )
-                else:
-                    if websocket_callback:
-                        websocket_callback(
-                            "validator", "Using batch validation mode...")
-                    validation_result = agent_2_validate_stimulus(
-                        model_client=model_client,
-                        new_stimulus=stimuli,
-                        experiment_design=experiment_design,
-                        properties=agent_2_properties,
-                        prompt_template=AGENT_2_PROMPT_TEMPLATE,
-                        stop_event=stop_event
-                    )
+                if not ablation["use_agent_2"]:
+                    validation_result = {}
+                elif not batched:
+                    if individual_validation:
+                        if websocket_callback:
+                            websocket_callback(
+                                "validator", f"Using individual validation mode - checking {len(agent_2_properties)} criteria...")
+                        validation_result = agent_2_validate_stimulus_individual(
+                            model_client=model_client,
+                            new_stimulus=stimuli,
+                            experiment_design=experiment_design,
+                            properties=agent_2_properties,
+                            stop_event=stop_event,
+                            websocket_callback=websocket_callback
+                        )
+                    else:
+                        if websocket_callback:
+                            websocket_callback(
+                                "validator", "Using batch validation mode...")
+                        validation_result = agent_2_validate_stimulus(
+                            model_client=model_client,
+                            new_stimulus=stimuli,
+                            experiment_design=experiment_design,
+                            properties=agent_2_properties,
+                            prompt_template=AGENT_2_PROMPT_TEMPLATE,
+                            stop_event=stop_event
+                        )
 
                 if isinstance(validation_result, dict) and validation_result.get('error') == 'Stopped by user':
                     stopped, partial_result = check_stop_and_return(
@@ -1303,7 +1413,7 @@ def generate_stimuli(settings):
 
                     # Check retry limit to avoid infinite loops
                     max_retries = 50
-                    if current_retry_count > max_retries:
+                    if current_retry_count > max_retries and not pending:
                         error_msg = f"Failed to generate valid stimulus after {max_retries} attempts. Consider adjusting validation criteria."
                         print(error_msg)
                         if websocket_callback:
@@ -1318,7 +1428,6 @@ def generate_stimuli(settings):
                         if websocket_callback:
                             websocket_callback(
                                 "validator", "Ablation: Skipping Agent 2 (Validation)")
-                        update_progress(iteration_num + 1)
                         break
                 else:
                     # All validations passed
@@ -1326,7 +1435,6 @@ def generate_stimuli(settings):
                     if websocket_callback:
                         websocket_callback(
                             "validator", "All validations passed, proceeding to next step...")
-                    update_progress(iteration_num + 1)
                     break
 
             except Exception as e:
@@ -1334,27 +1442,9 @@ def generate_stimuli(settings):
                 print(error_msg)
                 if websocket_callback:
                     websocket_callback("all", error_msg)
-                if len(record_list) > 0:
-                    df = pd.DataFrame(record_list)
-                    session_id = settings.get('session_id', 'default')
-                    timestamp = int(time.time())
-                    unique_id = ''.join(random.choice(
-                        '0123456789abcdef') for _ in range(6))
-                    suggested_filename = f"experiment_stimuli_results_{session_id}_{timestamp}_{unique_id}_error.csv"
-
-                    df['generation_timestamp'] = timestamp
-                    df['batch_id'] = unique_id
-                    df['total_iterations'] = total_iter_value
-                    df['error_occurred'] = True
-                    df['error_message'] = str(e)
-
-                    os.makedirs("outputs", exist_ok=True)
-                    suggested_filename = os.path.join(
-                        "outputs", f"experiment_stimuli_results_{session_id}_{timestamp}_{unique_id}.csv")
-
-                    return df, suggested_filename
-                else:
-                    raise e
+                if record_list:
+                    return create_partial_result(record_list, error_msg)
+                raise
 
         stopped, partial_result = check_stop_and_return(
             "Generation stopped after 'Validator'.")
@@ -1369,34 +1459,37 @@ def generate_stimuli(settings):
 
             # Step 3: Score
             if ablation["use_agent_3"]:
+                if stage_callback and not batched:
+                    stage_callback('scoring', iteration_num + 1)
                 # Check if individual scoring is enabled
                 individual_scoring = settings.get(
                     'agent_3_individual_scoring', False)
 
-                if individual_scoring:
-                    if websocket_callback:
-                        websocket_callback(
-                            "scorer", f"Using individual scoring mode - evaluating {len(agent_3_properties)} aspects...")
-                    scores = agent_3_score_stimulus_individual(
-                        model_client=model_client,
-                        valid_stimulus=stimuli,
-                        experiment_design=experiment_design,
-                        properties=agent_3_properties,
-                        stop_event=stop_event,
-                        websocket_callback=websocket_callback
-                    )
-                else:
-                    if websocket_callback:
-                        websocket_callback(
-                            "scorer", "Using batch scoring mode...")
-                    scores = agent_3_score_stimulus(
-                        model_client=model_client,
-                        valid_stimulus=stimuli,
-                        experiment_design=experiment_design,
-                        properties=agent_3_properties,
-                        prompt_template=AGENT_3_PROMPT_TEMPLATE,
-                        stop_event=stop_event
-                    )
+                if not batched:
+                    if individual_scoring:
+                        if websocket_callback:
+                            websocket_callback(
+                                "scorer", f"Using individual scoring mode - evaluating {len(agent_3_properties)} aspects...")
+                        scores = agent_3_score_stimulus_individual(
+                            model_client=model_client,
+                            valid_stimulus=stimuli,
+                            experiment_design=experiment_design,
+                            properties=agent_3_properties,
+                            stop_event=stop_event,
+                            websocket_callback=websocket_callback
+                        )
+                    else:
+                        if websocket_callback:
+                            websocket_callback(
+                                "scorer", "Using batch scoring mode...")
+                        scores = agent_3_score_stimulus(
+                            model_client=model_client,
+                            valid_stimulus=stimuli,
+                            experiment_design=experiment_design,
+                            properties=agent_3_properties,
+                            prompt_template=AGENT_3_PROMPT_TEMPLATE,
+                            stop_event=stop_event
+                        )
 
                 if isinstance(scores, dict) and all(v == 0 for v in scores.values()):
                     if stop_event.is_set():
@@ -1438,72 +1531,24 @@ def generate_stimuli(settings):
 
             # Update previous_stimuli
             previous_stimuli.append(stimuli)
+            accepted_values.update(values)
+            update_progress(iteration_num + 1)
 
-            # If some records have been generated, create intermediate results
-            if (iteration_num + 1) % 5 == 0 or iteration_num + 1 == total_iter_value:
-                temp_df = pd.DataFrame(record_list)
-                session_id = settings.get('session_id', 'default')
-                timestamp = int(time.time())
-                unique_id = ''.join(random.choice('0123456789abcdef')
-                                    for _ in range(6))
-                suggested_filename = f"experiment_stimuli_results_{session_id}_{timestamp}_{unique_id}.csv"
-
-                temp_df['generation_timestamp'] = timestamp
-                temp_df['batch_id'] = unique_id
-                temp_df['total_iterations'] = total_iter_value
-
-                if check_stop():
-                    return temp_df, suggested_filename
-
-                if iteration_num + 1 == total_iter_value:
-                    update_progress(total_iter_value)
-                    return temp_df, suggested_filename
+            if review_item and not review_item(record):
+                stop_event.set()
+                return create_partial_result(record_list, "Stopped for researcher review.", is_error=False)
 
         except Exception as e:
             error_msg = f"Error in scoring step: {str(e)}"
             print(error_msg)
             if websocket_callback:
                 websocket_callback("all", error_msg)
-            if len(record_list) > 0:
-                df = pd.DataFrame(record_list)
-                session_id = settings.get('session_id', 'default')
-                timestamp = int(time.time())
-                unique_id = ''.join(random.choice('0123456789abcdef')
-                                    for _ in range(6))
-                suggested_filename = f"experiment_stimuli_results_{session_id}_{timestamp}_{unique_id}_error.csv"
+            if record_list:
+                return create_partial_result(record_list, error_msg)
+            raise
 
-                df['generation_timestamp'] = timestamp
-                df['batch_id'] = unique_id
-                df['total_iterations'] = total_iter_value
-                df['error_occurred'] = True
-                df['error_message'] = str(e)
-
-                return df, suggested_filename
-            else:
-                raise e
-
-    # Check again if stopped at final step
-    if check_stop("Generation stopped at final step."):
-        if len(record_list) > 0:
-            df = pd.DataFrame(record_list)
-            session_id = settings.get('session_id', 'default')
-            timestamp = int(time.time())
-            unique_id = ''.join(random.choice('0123456789abcdef')
-                                for _ in range(6))
-            suggested_filename = f"experiment_stimuli_results_{session_id}_{timestamp}_{unique_id}.csv"
-
-            df['generation_timestamp'] = timestamp
-            df['batch_id'] = unique_id
-            df['total_iterations'] = total_iter_value
-            df['error_occurred'] = False
-            df['error_message'] = ""
-
-            completion_msg = f"Data generation completed for session {session_id}"
-            print(completion_msg)
-            if websocket_callback:
-                websocket_callback("all", completion_msg)
-            return df, suggested_filename
-        return None, None
+    if stop_event.is_set():
+        return create_partial_result(record_list, "Generation stopped by user.", is_error=False)
 
     # Only generate DataFrame and return results after all iterations
     if len(record_list) > 0:

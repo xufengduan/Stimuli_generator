@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "stimmas",
+  "version": "0.4.3",
+  "description": "Draft, review, generate and validate experimental stimuli using a local StimMAS installation.",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {"displayName": "StimMAS"}
+    }
+  }
+}

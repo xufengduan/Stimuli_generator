@@ -1,0 +1,68 @@
+Based on the experimental design and the example stimuli provided below, please complete the following tasks:
+1. Identify the experimental conditions associated with each stimulus.
+2. Specify the requirements that each stimulus must fulfill according to the design constraints.
+3. Propose scoring dimensions that should be used to evaluate the quality of each stimulus item.
+
+<Example>
+Experimental Design:
+This experiment investigates whether individuals tend to prefer shorter words in predictive linguistic contexts.
+Each stimulus item consists of a word pair and two sentence contexts:
+- The two words differ in length, with the shorter being an abbreviation of the longer. They are semantically equivalent and commonly used interchangeably in everyday English (e.g., chimp/chimpanzee, math/mathematics, TV/television).
+- Word pairs that form common multi-word expressions (e.g., final exam) are excluded.
+- The target word is omitted at the end of both sentence contexts:
+- One is a neutral context, which does not predict the target word.
+- The other is a supportive context, which strongly predicts the target word.
+- Both contexts are matched in length and plausibility.
+
+Stimuli Examples:
+- Stimulus 1:
+word_pair: math / mathematics
+neutral_context: Susan introduced herself as someone who loved…
+supportive_context: Susan was very bad at algebra, so she hated…
+- Stimulus 2:
+word_pair: bike / bicycle
+neutral_context: Last week John finally bought himself a…
+supportive_context: For commuting to work, John got a new…
+
+Expected Response Format:
+Components:
+["word_pair", "neutral_context", "supportive_context"]
+
+Requirements:
+{
+  "Synonymy": "Do the two words convey the same meaning?",
+  "Abbreviation": "Is the shorter word an abbreviation of the longer word?",
+  "Shared morpheme": "Do both words share a common morpheme?",
+  "Not Phrase": "Is neither word part of a multi-word phrase?",
+  "Real Word": "Are both words attested and used in natural English?",
+  "Short-Long Order": "Is the shorter word listed first in the pair?",
+  "Neutral Context Unpredictive": "Is the neutral context truly non-predictive of the target word?",
+  "Supportive Context Predictive": "Does the supportive context reliably elicit the target word?"
+}
+
+Scoring Dimensions:
+{
+  "unpredictability_neutral": "Degree to which the neutral context fails to predict the target (higher = more unpredictable; from 0 to 10)",
+  "predictability_supportive": "Degree to which the supportive context cues the target (higher = more predictable; from 0 to 10)",
+  "word_pair_frequency": "Frequency with which the two words are used interchangeably(higher = more frequent; from 0 to 10)",
+  "word_frequency_short": "Corpus frequency of the short word(higher = more frequent; from 0 to 10)",
+  "word_frequency_long": "Corpus frequency of the long word(higher = more frequent; from 0 to 10)",
+  "neutral_context_plausibility": "Realism and coherence of the neutral context(higher = more plausible; from 0 to 10)",
+  "supportive_context_plausibility": "Realism and coherence of the supportive context(higher = more plausible; from 0 to 10)"
+}
+</Example>
+
+Task for New Experiment
+Experimental Design:
+{Experimental design}
+
+Example Stimuli:
+{Example stimuli}
+
+Your Task:
+Using the format illustrated above, please:
+1. Identify the conditions represented in each stimulus item.
+2. List the requirements for a valid stimulus pair in this experiment.
+3. Propose a set of scoring dimensions to evaluate stimulus quality and conformity to design.
+4. A valid stimulus must meet all the listed requirements. That is, each requirement must evaluate to TRUE. Stimuli that violate any single requirement are to be considered non-compliant with the experimental design.
+5. Response me based on the expected format, without any introductary words.

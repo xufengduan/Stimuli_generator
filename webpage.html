@@ -47,7 +47,14 @@
             <p class="section-introduction">Fill in your experiment design and let the model generate customized stimuli.</p>
             <div class="pale-blue-section">
                 <input type="hidden" id="model_choice" name="model_choice" value="custom">
-                <div class="setup-step">
+                <div class="setup-step" id="local-assistant-step" hidden>
+                    <div class="step-heading"><h3><label for="local-assistant">Run with</label></h3></div>
+                    <div class="step-content form-group">
+                        <select id="local-assistant"><option value="">API model</option></select>
+                        <p class="model-reference-note" id="local-assistant-help" hidden>Uses the assistant signed in on this computer. Review your study below before selecting Generate stimulus.</p>
+                    </div>
+                </div>
+                <div class="setup-step" data-api-model-setting>
                     <div class="step-heading"><span class="step-number" aria-hidden="true">1</span><h3>Model</h3></div>
                     <div class="step-content">
                         <div id="model-mode-root">
@@ -87,7 +94,7 @@
                         </div>
                     </div>
                 </div>
-                <div id="custom_model_config" class="custom-model-panel">
+                <div id="custom_model_config" class="custom-model-panel" data-api-model-setting>
                     <div class="setup-step">
                         <div class="step-heading"><span class="step-number" aria-hidden="true">2</span><h3>Model Configuration</h3></div>
                         <div class="step-content model-configuration-grid">
@@ -131,7 +138,7 @@
                         </div>
                     </div>
                 </div>
-                <div class="setup-step api-key-step">
+                <div class="setup-step api-key-step" data-api-model-setting>
                     <div class="step-heading">
                         <span class="step-number" aria-hidden="true">3</span><h3><label for="api_key">API Key</label></h3>
                         <div class="tooltip info-icon" tabindex="0" aria-label="Help: API key" aria-describedby="field-help-5">
@@ -162,7 +169,7 @@
                         </nav>
                     </div>
                 </div>
-                    <div class="setup-step">
+                    <div class="setup-step" data-api-model-setting>
                         <div class="step-heading">
                             <span class="step-number" aria-hidden="true">4</span><h3>Advanced Parameters</h3>
                             <div class="tooltip info-icon" tabindex="0" aria-label="Help: Advanced parameters" aria-describedby="field-help-4">
@@ -442,18 +449,23 @@ Stimuli across conditions should be matched for [properties to control, e.g., le
             <div class="pale-blue-section">
                 <div class="output-controls">
                     <div class="form-group">
+                        <label for="batch_size">Batch size</label>
+                        <input type="text" id="batch_size" inputmode="numeric" value="10">
+                        <p class="description-text">Items processed together per model request by each agent.</p>
+                    </div>
+                    <div class="form-group">
                         <div class="label-container">
                             <label for="iteration">The number of items</label>
                             <div class="tooltip info-icon" tabindex="0" aria-label="Help: The number of items" aria-describedby="field-help-12">
                                 <span class="info-icon-inner" aria-hidden="true">i</span>
                                 <div class="tooltip-text markdown-content" id="field-help-12" role="tooltip">
                                     <h3>Number of items</h3>
-                                    <p>Enter a <strong>positive integer</strong>, such as <code>50</code>.</p>
+                                    <p>Enter the total number of items to generate across all batches.</p>
                                     <p>Each item is one complete set of the stimulus components you defined, including the content for its experimental conditions.</p>
                                 </div>
                             </div>
                         </div>
-                        <input type="text" id="iteration" placeholder="e.g. 50">
+                        <input type="text" id="iteration" inputmode="numeric" required value="10">
                     </div>
                     <div class="button-container">
                         <button id="generate_button"><i class="fas fa-play" aria-hidden="true"></i> Generate stimulus</button>

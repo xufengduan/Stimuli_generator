@@ -4,4 +4,5 @@ include requirements.txt
 include *.py
 include *.html
 recursive-include static *
-recursive-include stimulus_generator * 
+recursive-include examples *.json
+recursive-include stimulus_generator *.py

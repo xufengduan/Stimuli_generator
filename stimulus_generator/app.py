@@ -8,8 +8,11 @@ import re
 from threading import Event, Thread, Lock
 from functools import wraps
 from multiprocessing import Value
+from pathlib import Path
+from urllib.parse import urlsplit
+from .assistant_cli import ADAPTERS
 from .backend import generate_stimuli, custom_model_inference_handler
-from .csv_export import EXPORT_VERSION, export_csv_bytes, raw_csv_bytes, read_archived_csv, download_names
+from .csv_export import EXPORT_VERSION, export_csv_bytes, export_csv_pair, raw_csv_bytes, read_archived_csv, download_names
 from collections import defaultdict
 import io
 import shutil
@@ -17,7 +20,9 @@ from flask_socketio import SocketIO, emit
 import time
 
 
-WEB_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PACKAGE_DIR = Path(__file__).resolve().parent
+PACKAGED_WEB = PACKAGE_DIR / "web"
+WEB_ROOT = PACKAGED_WEB if PACKAGED_WEB.is_dir() else PACKAGE_DIR.parent
 app = Flask(__name__, static_folder=os.path.join(WEB_ROOT, 'static'))
 CORS(app)
 socketio = SocketIO(
@@ -35,9 +40,10 @@ socketio = SocketIO(
 )
 
 # Create a session store directory
-SESSION_DIR = os.path.join(WEB_ROOT, 'sessions')
-if not os.path.exists(SESSION_DIR):
-    os.makedirs(SESSION_DIR)
+SESSION_DIR = os.path.join(PACKAGE_DIR.parent, 'sessions')
+if WEB_ROOT == PACKAGED_WEB and not any(Path(SESSION_DIR).glob('*.pkl')):
+    SESSION_DIR = str(Path.home() / 'StimMAS' / 'sessions')
+os.makedirs(SESSION_DIR, exist_ok=True)
 
 # Global session state dictionary, save the object reference of active sessions
 # Use a lock to protect access to the dictionary
@@ -60,9 +66,10 @@ def write_archive_exports(session_id, entry, dataframe):
     if os.path.basename(filename) != filename:
         raise ValueError('Invalid result filename')
     config = entry.get('export_config', {})
+    wide, detailed = export_csv_pair(dataframe, config)
     variants = {
-        filename: export_csv_bytes(dataframe, config),
-        filename + '.detailed.csv': export_csv_bytes(dataframe, config, detailed=True),
+        filename: wide,
+        filename + '.detailed.csv': detailed,
         filename + '.raw.csv': raw_csv_bytes(dataframe),
     }
     for name, content in variants.items():
@@ -102,6 +109,7 @@ def archive_generation(session_id, state, partial=False):
         return
     entry = {'filename': filename, 'created_at': time.time(), 'rows': len(dataframe),
              'partial': bool(partial), 'export_config': state.get('export_config', {})}
+    entry['request_id'] = state.get('request_id')
     write_archive_exports(session_id, entry, dataframe)
     history.insert(0, entry)
 
@@ -109,8 +117,15 @@ def archive_generation(session_id, state, partial=False):
 
 
 def save_session(session_id, session_state):
+    with session_state['save_lock']:
+        _write_session(session_id, session_state)
+
+
+def _write_session(session_id, session_state):
     # Create a serializable session state copy
     serializable_state = {
+        'generation_active': bool(session_state['generation_thread'] and session_state['generation_thread'].is_alive()),
+        'request_id': session_state.get('request_id'),
         'generation_file': session_state['generation_file'],
         'error_message': session_state['error_message'],
         'current_iteration_value': session_state['current_iteration'].value,
@@ -155,6 +170,8 @@ def create_session_state():
         'current_iteration': Value('i', 0),
         # Shared variable, used to store the total iteration count
         'total_iterations': Value('i', 1),
+        'setup_lock': Lock(),
+        'save_lock': Lock(),
         'generation_thread': None,  # Store the generation thread
         'dataframe': None,  # Reset the dataframe
         'generation_history': [],
@@ -180,10 +197,13 @@ def load_session(session_id):
 
             # Create a complete session state
             session_state = create_session_state()
+            session_state['request_id'] = serialized_state.get('request_id')
             session_state['generation_file'] = serialized_state.get(
                 'generation_file')
-            session_state['error_message'] = serialized_state.get(
-                'error_message')
+            session_state['error_message'] = serialized_state.get('error_message')
+            if (serialized_state.get('generation_active') and not session_state['generation_file']
+                    and not serialized_state.get('stop_event_is_set') and not session_state['error_message']):
+                session_state['error_message'] = 'Generation was interrupted by a server restart. Start a new run.'
             session_state['generation_history'] = serialized_state.get('generation_history', [])
             session_state['export_config'] = serialized_state.get('export_config', {})
 
@@ -215,17 +235,14 @@ def load_session(session_id):
 
             # Add the loaded session state to the global dictionary
             with sessions_lock:
-                active_sessions[session_id] = session_state
-
-            return session_state
+                return active_sessions.setdefault(session_id, session_state)
     except Exception as e:
         print(f"Error loading session {session_id}: {str(e)}")
 
     # If loading fails, return a new session state and add it to the global dictionary
     session_state = create_session_state()
     with sessions_lock:
-        active_sessions[session_id] = session_state
-    return session_state
+        return active_sessions.setdefault(session_id, session_state)
 
 # WebSocket callback function, used to send messages to the frontend
 
@@ -282,7 +299,9 @@ def homepage():
     # Create a new session ID
     session_id = str(uuid.uuid4())
     # Redirect to the URL with the session ID
-    return redirect(f"/{session_id}")
+    study = request.args.get('study')
+    return redirect(url_for('session_homepage', session_id=session_id,
+                            study=study if study == 'active-passive' else None))
 
 
 @app.route("/<session_id>")
@@ -292,34 +311,58 @@ def session_homepage(session_id):
     return send_from_directory(root_dir, 'webpage.html')
 
 
+def local_assistant_request():
+    origin = request.headers.get('Origin')
+    return (app.config.get('LOCAL_ASSISTANTS', False) and request.remote_addr in {'127.0.0.1', '::1'}
+            and urlsplit(request.host_url).hostname in {'127.0.0.1', 'localhost', '::1'}
+            and (origin is None or origin == request.host_url.rstrip('/')))
+
+
+@app.route('/local_assistant_options')
+def local_assistant_options():
+    if not local_assistant_request():
+        return jsonify({'assistants': []})
+    assistants = [name for name, adapter in ADAPTERS.items() if shutil.which(adapter.executable)]
+    example = Path(WEB_ROOT) / 'examples' / 'active-passive.json'
+    return jsonify({'assistants': assistants,
+                    'example': json.loads(example.read_text(encoding='utf-8')) if example.is_file() else None})
+
+
 @app.route('/static/<path:filename>')
 def serve_static(filename):
     root_dir = WEB_ROOT
     return send_from_directory(os.path.join(root_dir, 'static'), filename)
 
 
-# Serialize request setup, including thread assignment/start, without blocking workers.
-generation_setup_lock = Lock()
-
-
 def serialize_generation_setup(func):
     @wraps(func)
-    def wrapped(*args, **kwargs):
-        if not generation_setup_lock.acquire(blocking=False):
-            return jsonify({'status': 'error', 'message': 'Generation setup is busy. Please retry.'}), 409
+    def wrapped(session_id):
         try:
-            return func(*args, **kwargs)
-        finally:
-            generation_setup_lock.release()
+            get_session_file(session_id)
+        except ValueError as error:
+            return jsonify({'status': 'error', 'message': str(error)}), 400
+        state = load_session(session_id)
+        with state['setup_lock']:
+            return func(session_id, state)
     return wrapped
 
 
 @app.route('/<session_id>/generate_stimulus', methods=['POST'])
 @serialize_generation_setup
-def generate_stimulus(session_id):
+def generate_stimulus(session_id, session_state):
     try:
-        # Load or create the session state
-        session_state = load_session(session_id)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not data:
+            return jsonify({'status': 'error', 'message': 'Missing request data'}), 400
+        request_id = data.get('requestId')
+        if request_id is not None:
+            if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
+                return jsonify({'status': 'error', 'message': 'Invalid request ID'}), 400
+            if request_id == session_state.get('request_id'):
+                return jsonify({'status': 'success', 'session_id': session_id,
+                                'total_iterations': session_state['total_iterations'].value})
+            if any(entry.get('request_id') == request_id for entry in session_state['generation_history']):
+                return jsonify({'status': 'error', 'message': 'This earlier run is already in generation history.'}), 409
 
         # Ensure the previous state is thoroughly cleaned
         with sessions_lock:
@@ -330,11 +373,6 @@ def generate_stimulus(session_id):
                 # Do not reset shared state while its worker may still be using it.
                 if session_state['generation_thread'] and session_state['generation_thread'].is_alive():
                     return jsonify({'status': 'error', 'message': 'Previous generation is still running. Stop it and wait before retrying.'}), 409
-
-        data = request.get_json()
-        if not isinstance(data, dict) or not data:
-            error_msg = "Missing request data"
-            return jsonify({'status': 'error', 'message': error_msg}), 400
 
         # Record more detailed request information, including the iteration count
         iteration_count = data.get('iteration', 'unknown')
@@ -362,10 +400,24 @@ def generate_stimulus(session_id):
         except (ValueError, TypeError):
             return jsonify({'status': 'error', 'message': 'Iteration must be a valid number'}), 400
 
+        if 'batchSize' in data:
+            batch_size = data['batchSize']
+            if type(batch_size) is not int or batch_size < 1:
+                return jsonify({'status': 'error', 'message': 'Batch size must be a positive integer'}), 400
+
+
         # Check the model choice
         model_choice = data.get('modelChoice', '')
         if not model_choice:
             return jsonify({'status': 'error', 'message': 'Please select a model'}), 400
+        if model_choice == 'assistant_cli':
+            if not local_assistant_request():
+                return jsonify({'status': 'error', 'message': 'Start the local assistant web server to use this option.'}), 403
+            assistant = data.get('assistant')
+            if not isinstance(assistant, str) or assistant not in ADAPTERS:
+                return jsonify({'status': 'error', 'message': 'Select a supported local assistant.'}), 400
+            if not shutil.which(ADAPTERS[assistant].executable):
+                return jsonify({'status': 'error', 'message': f'Install {assistant} and add it to PATH.'}), 400
 
         try:
             parsed_properties = {key: json.loads(data.get(key, default)) for key, default in (('agent1Properties', '{}'), ('agent2Properties', '{}'), ('agent3Properties', '{}'), ('previousStimuli', '[]'))}
@@ -381,6 +433,7 @@ def generate_stimulus(session_id):
             'experiment_design': data['experimentDesign'],
             'previous_stimuli': parsed_properties['previousStimuli'],
             'iteration': iteration,
+            'batch_size': data.get('batchSize', 1),
             'stop_event': session_state['stop_event'],
             'current_iteration': session_state['current_iteration'],
             'total_iterations': session_state['total_iterations'],
@@ -390,6 +443,9 @@ def generate_stimulus(session_id):
             'agent_3_individual_scoring': data.get('agent3IndividualScoring', False),
             'avoid_duplication_fields': data.get('avoidDuplicationFields', []),
         }
+
+        if model_choice == 'assistant_cli':
+            settings['assistant'] = assistant
 
         # Add custom model parameters if custom model is selected
         if model_choice == 'custom':
@@ -402,7 +458,7 @@ def generate_stimulus(session_id):
         for name in ('agent_1_properties', 'agent_2_properties', 'agent_3_properties'):
             if not isinstance(settings[name], dict):
                 return jsonify({'status': 'error', 'message': 'Agent properties must be JSON objects'}), 400
-        if not isinstance(settings['previous_stimuli'], list):
+        if not isinstance(settings['previous_stimuli'], list) or not all(isinstance(item, dict) for item in settings['previous_stimuli']):
             return jsonify({'status': 'error', 'message': 'Previous stimuli must be a JSON array'}), 400
         fields = settings['avoid_duplication_fields']
         if (not isinstance(fields, list) or any(not isinstance(field, str) or
@@ -420,6 +476,7 @@ def generate_stimulus(session_id):
         # Reset only after input validation has succeeded.
         with sessions_lock:
             archive_generation(session_id, session_state)
+            session_state['request_id'] = None
             session_state['export_config'] = {
                 'element_fields': fields,
                 'stimulus_fields': list(settings['agent_1_properties']),
@@ -433,6 +490,7 @@ def generate_stimulus(session_id):
             session_state['generation_file'] = None
             # Clear the error message before each generation
             session_state['error_message'] = None
+            session_state['stage'] = None
             session_state['dataframe'] = None  # Reset the dataframe
             # Clear the old thread reference
             session_state['generation_thread'] = None
@@ -441,15 +499,10 @@ def generate_stimulus(session_id):
             with session_state['current_iteration'].get_lock():
                 session_state['current_iteration'].value = 0
 
-            # Save the cleared state, ensuring persistence
-            save_session(session_id, session_state)
 
         # Initialize the total iteration count
         with session_state['total_iterations'].get_lock():
             session_state['total_iterations'].value = settings['iteration']
-
-        # Save the updated session state
-        save_session(session_id, session_state)
 
         # Create a callback function, used to update the session state
         def update_session_callback():
@@ -479,6 +532,12 @@ def generate_stimulus(session_id):
 
         # Add the callback function to settings
         settings['session_update_callback'] = update_session_callback
+
+        def set_stage(name, item):
+            session_state['stage'] = {'name': name, 'item': item, 'total': iteration,
+                                      'started': time.monotonic()}
+
+        settings['stage_callback'] = set_stage
 
         def run_generation():
             try:
@@ -545,18 +604,7 @@ def generate_stimulus(session_id):
                 # Lock the session access to ensure thread safety
                 with sessions_lock:
                     if session_id in active_sessions:
-                        # Clear the old dataframe and file information
-                        print(
-                            f"Session {session_id} - Cleaning up old dataframe and file information")
-                        session_state['dataframe'] = None
-                        session_state['generation_file'] = None
-
-                        # Force saving the empty state, ensuring old data is cleared
-                        save_session(session_id, session_state)
-
-                        # Then set the new data
-                        # Use deep copy, ensuring data is not shared
-                        session_state['dataframe'] = df.copy()
+                        session_state['dataframe'] = df
                         # Use the newly generated file name
                         session_state['generation_file'] = updated_filename
                         partial = is_stopped or len(df) < settings['iteration']
@@ -611,7 +659,15 @@ def generate_stimulus(session_id):
         print(
             f"Session {session_id} - Starting new generation thread (ID will be available after start)")
 
-        session_state['generation_thread'].start()
+        with sessions_lock:
+            session_state['request_id'] = request_id
+            try:
+                session_state['generation_thread'].start()
+                save_session(session_id, session_state)
+            except RuntimeError:
+                session_state['request_id'] = None
+                session_state['generation_thread'] = None
+                raise
 
         # Get actual thread ID after start
         actual_thread_id = session_state['generation_thread'].ident
@@ -690,17 +746,15 @@ def generation_status(session_id):
                 print(
                     f"Session {session_id} - Progress: {progress:.2f}%, Current: {session_state['current_iteration'].value}, Total: {session_state['total_iterations'].value}, Thread running: {thread_running}")
 
-                # Only when the iteration is complete, the file is generated, and the generation thread is completed, it is truly completed
-                if (session_state['current_iteration'].value == session_state['total_iterations'].value
-                        and session_state['generation_file']
-                        and not thread_running):
+                if session_state['generation_file'] and not thread_running:
 
                     # Check if the file name contains the current session ID, avoiding returning files from other sessions
                     filename = session_state['generation_file']
                     if session_id in filename:
                         # Output file information for debugging
                         print(f"Returning completed file: {filename}")
-                        return jsonify({'status': 'completed', 'file': filename})
+                        return jsonify({'status': 'completed', 'file': filename, 'partial': progress < 100,
+                                        'progress': progress})
                     else:
                         # The file name does not match the current session, possibly an incorrect file
                         print(
@@ -713,7 +767,11 @@ def generation_status(session_id):
                         session_state['error_message'] = "Generation completed but no file was produced"
                         return jsonify({'status': 'error', 'error_message': 'Generation completed but no file was produced. Please refresh the page and try again.'})
 
-                    return jsonify({'status': 'running', 'progress': progress})
+                    stage = session_state.get('stage')
+                    if stage:
+                        stage = {**stage, 'seconds': int(time.monotonic() - stage['started'])}
+                        del stage['started']
+                    return jsonify({'status': 'running', 'progress': progress, 'stage': stage})
 
     # If there is no active session in the global dictionary, fall back to loading from the file
     session_state = load_session(session_id)
@@ -749,13 +807,13 @@ def generation_status(session_id):
         print(
             f"Session {session_id} - Progress: {progress:.2f}%, Current: {session_state['current_iteration'].value}, Total: {session_state['total_iterations'].value}")
 
-        # When loading from a file, there is no thread information, so only based on progress and file situation to judge
-        if session_state['current_iteration'].value == session_state['total_iterations'].value and session_state['generation_file']:
+        if session_state['generation_file']:
             # Check if the file name contains the current session ID
             filename = session_state['generation_file']
             if session_id in filename:
                 print(f"Returning completed file (from disk): {filename}")
-                return jsonify({'status': 'completed', 'file': filename})
+                return jsonify({'status': 'completed', 'file': filename, 'partial': progress < 100,
+                                'progress': progress})
             else:
                 print(
                     f"Warning: File {filename} does not match session {session_id}")
@@ -807,7 +865,7 @@ def generation_history(session_id):
         for entry in state['generation_history']:
             ensure_archive_exports(session_id, entry)
         save_session(session_id, state)
-        history = [{key: value for key, value in entry.items() if key != 'export_config'}
+        history = [{key: value for key, value in entry.items() if key not in ('export_config', 'request_id')}
                    for entry in state['generation_history']]
     return jsonify({'history': history})
 

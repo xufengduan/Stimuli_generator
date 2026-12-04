@@ -166,3 +166,8 @@ def build_export_frames(dataframe, config=None):
 def export_csv_bytes(dataframe, config=None, detailed=False):
     frames = build_export_frames(dataframe, config)
     return frames[bool(detailed)].to_csv(index=False).encode('utf-8-sig')
+
+
+def export_csv_pair(dataframe, config=None):
+    wide, detailed = build_export_frames(dataframe, config)
+    return wide.to_csv(index=False).encode('utf-8-sig'), detailed.to_csv(index=False).encode('utf-8-sig')
